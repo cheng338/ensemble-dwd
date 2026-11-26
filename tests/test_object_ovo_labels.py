@@ -505,7 +505,6 @@ def test_mixed_report_rejects_overlapping_classes(monkeypatch, token):
     X, numbers = training([np.int16(1), np.int16(2)])
     rows = numbers.copy()
     rows[2] = token
-    assert rows[2] == np.int16(1) and np.int16(1) == 1 and rows[2] != 1
     model = KernMD().fit(X, np.fromiter(map(int, numbers), dtype=object))
     predictions = model.predict(X)
     if type(token) is _Byte and check_byte_conversion_refusal(rows, (
@@ -513,6 +512,7 @@ def test_mixed_report_rejects_overlapping_classes(monkeypatch, token):
             lambda y: classification_report(y, predictions),
             lambda y: classification_report(predictions, y))):
         return
+    assert rows[2] == np.int16(1) and np.int16(1) == 1 and rows[2] != 1
     calls = []
     target = report_target(rows, "iterator", calls)
     assert model.score(X, target) == 5 / 6

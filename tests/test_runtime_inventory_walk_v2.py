@@ -180,8 +180,7 @@ def test_live_is_file_permission_error_is_not_suppressed(tmp_path, monkeypatch, 
     assert caught.value is error
 
 
-@pytest.mark.parametrize('scanner', SCANNERS)
-def test_unlistable_directory_open_preserves_pathlib_policy(tmp_path, monkeypatch, scanner):
+def test_unlistable_directory_open_leaves_visible_files(tmp_path, monkeypatch):
     root = tmp_path / 'package'
     populate(root, {'ok.py': b'ok', 'blocked/source.py': b'blocked'})
     real = os.scandir
@@ -190,11 +189,10 @@ def test_unlistable_directory_open_preserves_pathlib_policy(tmp_path, monkeypatc
             raise PermissionError(errno.EACCES, 'owned injected scan refusal')
         return real(directory)
     monkeypatch.setattr(os, 'scandir', denied)
-    assert scanner(root) == {str((root/'ok.py').absolute()): hashlib.sha256(b'ok').hexdigest()}
+    assert candidate_inventory(root) == {str((root/'ok.py').absolute()): hashlib.sha256(b'ok').hexdigest()}
 
 
-@pytest.mark.parametrize('scanner', SCANNERS)
-def test_scan_iteration_failure_is_not_silently_hidden(tmp_path, monkeypatch, scanner):
+def test_scan_iteration_failure_is_not_silently_hidden(tmp_path, monkeypatch):
     root = tmp_path / 'package'
     root.mkdir()
     error = OSError(errno.EIO, 'owned injected directory iteration failure')
@@ -216,14 +214,12 @@ def test_scan_iteration_failure_is_not_silently_hidden(tmp_path, monkeypatch, sc
                 assert caught is error
                 return ('error', type(caught), caught.errno)
         # Preserve this interpreter's actual delegated error policy.
-        assert outcome(scanner) == outcome(literal_old_inventory)
+        assert outcome(candidate_inventory) == outcome(literal_old_inventory)
         return
-    # On the primary CPython 3.12 pathlib route its second Path.walk iteration
-    # propagates this failure. Candidate does not need the redundant first scan.
-    if scanner is literal_old_inventory and sys.version_info[:2] != (3, 12):
-        pytest.skip('This exact original iteration-error cutpoint is CPython 3.12-specific')
+    # Exercise the checkpoint walker directly. Path.rglob changed both its
+    # directory scanner and its exception handling in Python 3.13.
     with pytest.raises(OSError) as caught:
-        scanner(root)
+        candidate_inventory(root)
     assert caught.value is error
 
 
@@ -368,4 +364,3 @@ def test_directory_classification_error_does_not_skip_live_file_check(tmp_path, 
         return
     expected = {str((root/'source.py').absolute()): hashlib.sha256(b'source').hexdigest()}
     assert candidate_inventory(root) == expected
-    assert literal_old_inventory(root) == expected

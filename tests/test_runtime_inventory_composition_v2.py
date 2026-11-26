@@ -89,7 +89,7 @@ def test_no_walk_keeps_delegated_iterator_failure_and_prior_yield():
 
 @pytest.mark.parametrize('stage', ['scan-open', 'scan-iteration', 'directory-classification'])
 @pytest.mark.parametrize('code', [errno.EACCES, errno.EIO, errno.ENOENT])
-def test_production_error_policy_matches_actual_interpreter_rglob(tiny_runtime, monkeypatch, stage, code):
+def test_production_inventory_scan_errors(tiny_runtime, monkeypatch, stage, code):
     root = tiny_runtime.root
     blocked = root / 'blocked'
     populate(root, {'visible.py': b'visible', 'blocked/inside.py': b'inside'})
@@ -145,7 +145,16 @@ def test_production_error_policy_matches_actual_interpreter_rglob(tiny_runtime, 
                 return ('error', type(error), error.errno)
             return ('inventory', dict(checkpoint._RUNTIME_PACKAGE_FILES))
 
-    assert observe(False) == observe(True)
+    actual = observe(False)
+    if not MODERN_WALK:
+        assert actual == observe(True)
+    elif stage == 'scan-iteration':
+        # An incomplete directory read cannot establish a checkpoint inventory.
+        assert actual == ('error', type(failure), code)
+    else:
+        expected = literal_members(root)
+        del expected[str((blocked / 'inside.py').absolute())]
+        assert actual == ('inventory', expected)
 
 
 @pytest.mark.skipif(MODERN_WALK, reason='This exact legacy-root contract is exercised on actual Python without Path.walk')
