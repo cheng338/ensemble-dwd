@@ -31,7 +31,8 @@ from search_support import (_io_path, _resolved_public_path, bare_parameters, da
                             record_failure, write_failure_json,
                             write_json_atomic)
 from tune_mnist import fully_valid_candidate_mask, ranked_valid_indices
-from search_support import score_value, score_token, token_value, comparable_tokens, equal_score_tokens
+from search_support import (score_value, score_token, token_value, comparable_tokens, equal_score_tokens,
+                            exact_accuracy_available)
 from search_support import score_nonimproving
 from search_support import label_accuracy_score as accuracy_score, preserve_text_sequence
 from ratio_refinement import (RatioRefinementConfig, next_ratio_stage,
@@ -39,7 +40,7 @@ from ratio_refinement import (RatioRefinementConfig, next_ratio_stage,
 from numerical_confirmation import (NumericalConfirmationConfig, validate_confirmation,
                                     run_numerical_confirmation)
 from work_reporting import (aggregate_work_summaries, summarize_cache_diagnostics)
-from evaluation_reporting import (classification_report, numerical_check_summary,
+from evaluation_reporting import (classification_report, numerical_check_summary, refit_stationarity,
                                   selection_composition)
 from stage_reporting import (candidate_budget, grid_proposal, publish_report,
                              safe_report, workload_plan)
@@ -114,9 +115,26 @@ def _results(rows, n_folds):
     keys = ['mean_test_score', 'std_test_score', 'mean_fit_time', 'std_fit_time',
             'mean_score_time', 'std_score_time']
     keys += [f'split{fold}_test_score' for fold in range(n_folds)]
-    return {'params': [row['params'] for row in rows],
-            'accuracy_evidence': [row.get('accuracy_evidence') for row in rows],
-            **{key: np.asarray([row[key] for row in rows], dtype=float) for key in keys}}
+    results = {'params': [row['params'] for row in rows],
+               'accuracy_evidence': [row.get('accuracy_evidence') for row in rows],
+               **{key: np.asarray([row[key] for row in rows], dtype=float) for key in keys}}
+    if any('stationarity' in row for row in rows):
+        results['stationarity'] = [row.get('stationarity') for row in rows]
+    return results
+
+
+def _reported_ranks(results, ranked):
+    """Assign competition ranks from the selection policy's ordered eligible indices."""
+    ranks = np.full(len(results['params']), len(ranked) + 1, dtype=np.int32)
+    exact = exact_accuracy_available(results)
+    previous = None
+    for position, index in enumerate(ranked, start=1):
+        value = score_value(results, index, exact=exact)
+        if value != previous:
+            rank = position
+            previous = value
+        ranks[index] = rank
+    return ranks
 
 
 def _rounded_geometric_extension(ordered, side):
@@ -779,6 +797,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             'config': asdict(numerical_confirmation), 'profile': confirmation_profile,
             'policy_sha256': hashlib.sha256(Path(__file__).with_name('numerical_confirmation.py').read_bytes()).hexdigest()}
     rows, stages, seen = [], [], set()
+    accumulated = _results(rows, len(folds))
+    ranked = []
     searches = {}
     policy_state = {}
     ratio_policy_state = {}
@@ -858,7 +878,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         return summary
 
     def evaluate(label, candidates, proposal_report=None):
-        nonlocal phase, last_search, active_work
+        nonlocal phase, last_search, active_work, accumulated, ranked
         phase = label + '_cv'
         write_json_atomic(run_dir / 'status.json', {
             'state': 'running', 'phase': phase, 'new_candidates': len(candidates),
@@ -894,6 +914,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             rows.append({'params': bare, 'stage': label, 'stage_index': index,
                          'accuracy_evidence': deepcopy(current.get('accuracy_evidence', [None] * len(current['params']))[index]),
                          **{key: float(current[key][index]) for key in keys}})
+            if 'stationarity' in current:
+                rows[-1]['stationarity'] = current['stationarity'][index]
             seen.add(parameter_hash(bare))
         stage = {'name': label, 'new_candidates': len(candidates),
                  'total_candidates': len(rows), 'wall_seconds': elapsed,
@@ -902,11 +924,14 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         write_json_atomic(run_dir / (label + '-cv.json'), {
             **stage, 'cv_results': {**current, 'params': [bare_parameters(p) for p in current['params']]},
             'fully_valid': fully_valid_candidate_mask(current)}, replace=resume)
+        accumulated = _results(rows, len(folds))
+        ranked = ranked_valid_indices(accumulated)
+        if 'stationarity' in accumulated:
+            accumulated['rank_test_score'] = _reported_ranks(accumulated, ranked)
         write_json_atomic(run_dir / 'accumulated-cv.json', {
-            'cv_results': _results(rows, len(folds)), 'stages': stages}, replace=True)
+            'cv_results': accumulated, 'stages': stages}, replace=True)
         last_search = search
         searches[label] = search
-        ranked = ranked_valid_indices(_results(rows, len(folds)))
         if not len(ranked):
             raise ValueError('No candidate has finite scores on every validation fold.')
         print(f'{label}: best accumulated CV accuracy {rows[int(ranked[0])]["mean_test_score"]:.6f}; '
@@ -958,14 +983,18 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         break
                     evaluate(proposal['phase'], proposal['candidates'], proposal.get('proposal_report'))
 
-            results = _results(rows, len(folds))
+            results = accumulated
             check_selection_state()
-            ranked = ranked_valid_indices(results) if rows else []
             index = int(ranked[0]) if len(ranked) else None
             selection = None if index is None else {
                 'candidate_index': index, 'parameters': rows[index]['params'],
                 'source_stage': rows[index]['stage'],
                 'mean_cv_accuracy': rows[index]['mean_test_score']}
+            if selection is not None and 'stationarity' in results:
+                ties = [int(i) for i in ranked if results['rank_test_score'][i] == 1]
+                selection['tied_best_candidate_indices'] = ties
+                print(f'Best CV candidate {index}; tied best indices {ties}. '
+                      f'Per-candidate scores and stationarity: {run_dir / "accumulated-cv.json"}', flush=True)
             if selection is not None and cv_seeds is not None:
                 selection.update(cv_seeds=list(cv_seeds), seed_parameter=seed_parameter,
                                  refit_seed=refit_seed)
@@ -1107,6 +1136,12 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                     refit[name] = reporter()
                 except Exception as error:
                     refit[name] = unavailable_report(error)
+            try:
+                final_coverage = refit_stationarity(model, refit['diagnostics'])
+            except Exception as error:
+                final_coverage = unavailable_report(error)
+            if final_coverage is not None:
+                refit['stationarity'] = final_coverage
             refit_work['numerical_checks'] = refit['numerical_checks']
             active_work = None
             if cv_seeds is not None:
@@ -1181,6 +1216,9 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             confirmation_work['state'] = 'not_performed_replay'
             for name in ('selection', 'review', 'refit', 'completed'):
                 write_json_atomic(run_dir / (name + '.json'), saved[name], replace=True)
+            if 'stationarity' in saved.get('cv_results', {}):
+                write_json_atomic(run_dir / 'accumulated-cv.json', {
+                    'cv_results': saved['cv_results'], 'stages': saved['stages']}, replace=True)
             if 'numerical_confirmation' in saved:
                 write_json_atomic(run_dir / 'numerical-confirmation.json',
                                   saved['numerical_confirmation'], replace=True)

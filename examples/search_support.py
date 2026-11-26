@@ -38,7 +38,16 @@ def json_safe(value):
     if isinstance(value, np.ndarray):
         return json_safe(value.tolist())
     if isinstance(value, np.generic):
-        return json_safe(_label_value(value))
+        scalar = _label_value(value)
+        if isinstance(scalar, np.floating):
+            # Extended precision may have no lossless Python scalar. Preserve
+            # finite values outside binary64 precision/range as round-trip text.
+            if not np.isfinite(scalar):
+                return None
+            number = float(scalar)
+            return (number if type(scalar)(number) == scalar else
+                    np.format_float_scientific(scalar, unique=True, trim='k'))
+        return json_safe(scalar)
     if isinstance(value, dict):
         return {str(key): json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

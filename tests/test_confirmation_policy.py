@@ -1,5 +1,6 @@
 """Policy and provenance checks for optional DWD iteration confirmation."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -18,6 +19,8 @@ if EXAMPLES not in sys.path:
 from adaptive_search import AdaptiveSearchConfig
 from cv_checkpoint import CheckpointError
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
+from evaluation_reporting import candidate_stationarity, dwd_stopping_profile, fitted_stationarity
+from search_support import json_safe
 from numerical_confirmation import (NumericalConfirmationConfig, _diagnostic_summary,
                                     compare_rankings, run_numerical_confirmation,
                                     validate_confirmation)
@@ -53,6 +56,54 @@ class DerivedDWD(EnsembleKernelDWD):
 
 
 class ConfirmationPolicyTests(unittest.TestCase):
+    def test_extended_tolerance_survives_profile_and_candidate_json(self):
+        value = np.nextafter(np.longdouble(1), np.longdouble(2))
+        model = pipeline().set_params(ensemble__tol=value)
+        profile = dwd_stopping_profile(model)
+        record = json.loads(json.dumps(json_safe({'settings': profile, 'params': {'ensemble__tol': value},
+                                                   'array': np.array(value)}), allow_nan=False))
+        for saved in (record['settings']['tol'], record['params']['ensemble__tol'], record['array']):
+            self.assertEqual(np.longdouble(saved), value)
+        self.assertIsNone(json_safe(np.array(np.longdouble('inf'))))
+
+    def test_report_preserves_random_state_and_identifies_the_seed_schedule(self):
+        rng = np.random.RandomState(51)
+        model = pipeline().set_params(ensemble__random_state=rng)
+        state = parameter_hash(rng.get_state())
+        expected = {'type': 'numpy.random.RandomState', 'state_hash': state}
+        self.assertEqual(dwd_stopping_profile(model)['seed'], expected)
+        self.assertEqual(parameter_hash(rng.get_state()), state)
+        # A seed schedule may apply to another pipeline parameter.
+        profile = dwd_stopping_profile(model, seeds=[1, 2], seed_parameter='other__random_state')
+        self.assertEqual(profile['seed'], expected)
+        self.assertEqual(profile['cv_seeds'], [1, 2])
+        model.steps[-1] = ('ovo', OvOClassifier(model.steps[-1][1]))
+        profile = dwd_stopping_profile(model, seeds=[1, 2], seed_parameter='ovo__estimator__random_state')
+        self.assertNotIn('seed', profile)
+
+    def test_partial_ovo_coverage_preserves_known_flags_and_missing_slots(self):
+        profile = {'ovo': True, 'M': 2}
+        one_pair = {'converged_': [True, False, True], 'final_estimator': {'termination_reason_': 'max_iter'}}
+        partial = {'pairwise_estimators': [{'diagnostics': one_pair}]}
+        summary = fitted_stationarity(partial, profile, 3)
+        self.assertEqual([summary['bases'][field] for field in ('met', 'missed', 'unknown')], [1, 1, 4])
+        self.assertEqual([summary['finals'][field] for field in ('met', 'missed', 'unknown')], [1, 0, 2])
+        self.assertEqual(summary['bases']['termination_reasons'], {'unknown': 6})
+        self.assertEqual(summary['finals']['termination_reasons'], {'unknown': 2, 'max_iter': 1})
+        for invalid_vector in ([True], [1, 0, 1]):
+            one_pair['converged_'] = invalid_vector
+            self.assertEqual(fitted_stationarity(partial, profile, 3)['bases']['unknown'], 6)
+
+    def test_ineligible_receipt_has_no_assessed_learners(self):
+        records = [(42, 0, ({'state': 'ineligible', 'score': None,
+                              'failure': {'category': 'ineligible_selection'}}, True))]
+        summary = candidate_stationarity({'ovo': False, 'M': 5}, [], records)
+        self.assertEqual(summary['ineligible_evaluations'], 1)
+        self.assertTrue(summary['evaluations'][0]['replayed'])
+        self.assertEqual(summary['evaluations'][0]['failure_category'], 'ineligible_selection')
+        self.assertNotIn('bases', summary['evaluations'][0])
+        self.assertEqual(summary['bases']['unknown'], 0)
+
     def test_configuration_requires_explicit_larger_integer_budget(self):
         with self.assertRaises(TypeError):
             NumericalConfirmationConfig()

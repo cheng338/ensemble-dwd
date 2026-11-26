@@ -1360,9 +1360,38 @@ runs can retain completed pairs with the optional recovery setting.
 
 ### Numerical-budget confirmation
 
-The binary and multiclass DWD tuning commands offer a separate diagnostic
-through `--confirm-max-iter N`. It is disabled by default. Supply a positive
-integer greater than the original DWD iteration cap, 100 in the commands.
+The binary and multiclass DWD tuning commands apply `--stopping`, `--max-iter`
+and `--tol` to every base and final learner throughout CV and the full-training
+refit. The defaults are `objective`, 100 updates per solver attempt and a
+stationarity tolerance of `1e-6`. For example, `--stopping optimality --max-iter
+2000 --tol 1e-6` checks stationarity during each fit. Use `--stopping fixed`
+to request a fixed update budget. Inspect each learner's `converged_` flag
+to see whether its returned fit met the target.
+
+For every evaluated candidate, `accumulated-cv.json` places `stationarity`
+beside `params`, `mean_test_score`, `accuracy_evidence`, and `rank_test_score`
+in the same candidate order. Each stationarity entry records the effective
+stopping rule, iteration cap, objective-change tolerance and stationarity
+tolerance. Single-seed runs identify the ensemble's seed or a fingerprint of
+its supplied `RandomState`. Multi-seed runs record the CV seeds and the
+parameter they vary. Extended-precision numeric settings that binary64 cannot
+represent exactly use round-trip decimal strings in the JSON records.
+The `bases` and `finals` summaries give counts that met or missed
+the stationarity target or have unknown status, actual termination reasons,
+and the maximum available residual. A model can stop for small objective
+change with its stationarity target still unmet.
+
+The `evaluations` list retains each sampling seed, fold, accuracy, available
+correct/total counts, and both learner summaries. OvO summaries include all
+binary pairs. Ineligible evaluations have a failure category and contribute
+no successful learner assessments. Replayed and equivalent-fold records
+describe the learners supporting that candidate's predictions. For newly
+executed work, consult the separate work summary. The selected index and
+all exactly tied best indices are recorded in `selection.json`. The separate
+full-training assessment is in `refit.json` under `stationarity`.
+
+For a separate shortlist diagnostic, supply `--confirm-max-iter N` with a
+positive integer greater than the chosen `--max-iter`.
 `--confirm-top-k K` limits the shortlist to `K` candidates, with a default of
 three and a minimum of two; it requires `--confirm-max-iter`. The SVM tuning
 command does not expose this DWD option.
@@ -1408,8 +1437,10 @@ multiclass confirmation repeats that work for every class pair. The original
 these declared confirmation repetitions are additional work. No runtime or
 accuracy improvement is implied.
 
-Confirmation settings are part of the saved run identity and must remain
-unchanged on resume. `numerical-confirmation.json` preserves the shortlist,
+The baseline solver settings and the confirmation settings are part of the
+saved run identity. Resume with the original settings and workflow source,
+including the original checkout for a run started with an earlier release.
+`numerical-confirmation.json` preserves the shortlist,
 original and confirmation scores, ranking changes, timing and stopping
 diagnostics, including multiclass pair details. A separate checkpoint context
 under `numerical-confirmation/` stores its completed fold-seed evaluations. Verified completed work can be reused after interruption;

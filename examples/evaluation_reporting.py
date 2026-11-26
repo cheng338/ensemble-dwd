@@ -3,6 +3,7 @@
 Use the predictions already obtained for ordinary accuracy. Numerical counters
 describe observed learner records, not a replacement for measured pipeline time.
 """
+from collections import Counter
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -14,12 +15,141 @@ from operator import is_
 from sys import modules
 
 import numpy as np
+from joblib import hash as parameter_hash
 
 from dwd._validation import (_PLAIN_REAL_TYPES, _SelectedTemporalObservations, _comparison_labels, _custom_comparison_types,
                              _is_boxed_nat, _is_temporal_nat, _label_source_and_target, _numeric_abc_instance,
                              _original_label_vector, _pandas_target_array, _python_label, _sparse_text_fill,
                              _temporal_label_key, _unbox_numeric_array, exact_label_matches, exact_sparse_uint64_target)
 from ensemble_dwd._validation import _class_mask, _label_value
+
+
+def dwd_stopping_profile(estimator, *, seeds=None, seed_parameter=None):
+    """Effective controls for an ensemble DWD fit, including its OvO wrapper."""
+    from sklearn.pipeline import Pipeline
+    from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
+    from search_support import json_safe
+
+    seed_path = []
+    if isinstance(estimator, Pipeline) and estimator.steps:
+        step_name, estimator = estimator.steps[-1]
+        seed_path.append(step_name)
+    ovo = isinstance(estimator, OvOClassifier)
+    binary = estimator.estimator if ovo else estimator
+    if not isinstance(binary, EnsembleKernelDWD):
+        return None
+    if ovo:
+        seed_path.append('estimator')
+    profile = dict(ovo=ovo, M=binary.M, stopping=binary.stopping, max_iter=binary.max_iter,
+                   tol=binary.tol, obj_tol=binary.obj_tol)
+    if seeds is not None:
+        profile.update(cv_seeds=list(seeds), seed_parameter=seed_parameter)
+    if seeds is None or seed_parameter != '__'.join([*seed_path, 'random_state']):
+        seed = binary.random_state
+        if isinstance(seed, np.random.RandomState):
+            seed = {'type': 'numpy.random.RandomState', 'state_hash': parameter_hash(seed.get_state())}
+        profile['seed'] = seed
+    return json_safe(profile)
+
+
+def _stationarity_counts():
+    return dict(met=0, missed=0, unknown=0, termination_reasons=Counter(),
+                residuals_reported=0, max_residual=None)
+
+
+def _add_learner(counts, record, wrapper_flag=None):
+    record = record if isinstance(record, dict) else {}
+    flag = record.get('converged_', record.get('converged'))
+    if not isinstance(flag, (bool, np.bool_)):
+        flag = wrapper_flag
+    checked = record.get('stationarity_checked_', record.get('stationarity_checked'))
+    if (isinstance(checked, (bool, np.bool_)) and not checked) or not isinstance(flag, (bool, np.bool_)):
+        counts['unknown'] += 1
+    else:
+        counts['met' if flag else 'missed'] += 1
+    reason = record.get('termination_reason_', record.get('termination_reason'))
+    counts['termination_reasons'][reason if isinstance(reason, str) else 'unknown'] += 1
+    residual = _number(record.get('stationarity_residual_', record.get('stationarity_residual')))
+    if residual is not None:
+        counts['residuals_reported'] += 1
+        maximum = counts['max_residual']
+        counts['max_residual'] = residual if maximum is None else max(maximum, residual)
+
+
+def _add_counts(total, counts):
+    for field in ('met', 'missed', 'unknown', 'residuals_reported'):
+        total[field] += counts[field]
+    total['termination_reasons'].update(counts['termination_reasons'])
+    maximum = counts['max_residual']
+    if maximum is not None and (total['max_residual'] is None or maximum > total['max_residual']):
+        total['max_residual'] = maximum
+
+
+def _wrapper_flags(flags, count):
+    if (isinstance(flags, (list, tuple)) and len(flags) == count + 1
+            and all(isinstance(flag, (bool, np.bool_)) for flag in flags)):
+        return flags
+    return None
+
+
+def base_stationarity(bases, flags, count):
+    """Summarize expected base learners once, using intact wrapper flags when needed."""
+    counts = _stationarity_counts()
+    flags = _wrapper_flags(flags, count)
+    for index in range(count):
+        _add_learner(counts, bases[index] if index < len(bases) else {}, flags[index] if flags else None)
+    return counts
+
+
+def fitted_stationarity(diagnostics, profile, pair_count):
+    """Scientific coverage of a successful fit, including reused learners."""
+    totals = {'bases': _stationarity_counts(), 'finals': _stationarity_counts()}
+    if profile['ovo']:
+        pairs = [pair.get('diagnostics', {}) for pair in diagnostics.get('pairwise_estimators', [])]
+    else:
+        pairs = [diagnostics]
+    m = profile['M']
+    for index in range(pair_count):
+        facts = pairs[index] if index < len(pairs) else {}
+        compact = facts.get('base_stationarity')
+        if compact is None:
+            compact = base_stationarity(facts.get('base_diagnostics_', []), facts.get('converged_'), m)
+        _add_counts(totals['bases'], compact)
+        flags = _wrapper_flags(facts.get('converged_'), m)
+        _add_learner(totals['finals'], facts.get('final_estimator'), flags[-1] if flags else None)
+    return totals
+
+
+def candidate_stationarity(profile, pairs_per_fold, evaluations):
+    """Accumulate coverage across candidate/seed/fold slots, separate from execution counts."""
+    total = {'bases': _stationarity_counts(), 'finals': _stationarity_counts()}
+    cells = []
+    ineligible = 0
+    for seed, fold, (record, reused) in evaluations:
+        cell = dict(seed=seed, fold=fold, state=record['state'], accuracy=record['score'],
+                    accuracy_counts=record.get('accuracy_counts'), replayed=bool(reused),
+                    equivalent_fold='equivalent_reuse' in record)
+        if record['state'] == 'ineligible':
+            cell['failure_category'] = record['failure']['category']
+            ineligible += 1
+        else:
+            coverage = fitted_stationarity(record.get('diagnostics', {}), profile,
+                                          pairs_per_fold[fold] if profile['ovo'] else 1)
+            for role, counts in coverage.items():
+                _add_counts(total[role], counts)
+            cell.update(coverage)
+        cells.append(cell)
+    return dict(settings=profile, ineligible_evaluations=ineligible, evaluations=cells, **total)
+
+
+def refit_stationarity(model, diagnostics):
+    """Summarize the actual full-training refit independently of validation folds."""
+    profile = dwd_stopping_profile(model)
+    if profile is None:
+        return None
+    terminal = model.steps[-1][1] if hasattr(model, 'steps') else model
+    pairs = len(terminal.pairs_) if profile['ovo'] else 1
+    return dict(settings=profile, **fitted_stationarity(diagnostics, profile, pairs))
 
 
 def _report_input(value):

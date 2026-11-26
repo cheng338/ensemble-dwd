@@ -55,8 +55,9 @@ from search_support import (ACCURACY_AGGREGATION, accuracy_fraction, accuracy_ev
                             apply_accuracy_evidence, score_ranks, score_value)
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
 from ensemble_dwd._validation import _class_mask, _label_value
-from dwd._validation import _comparison_labels, exact_sparse_uint64_target
+from dwd._validation import _comparison_labels, _discrete_training_labels, exact_sparse_uint64_target
 from work_reporting import summarize_records
+from evaluation_reporting import base_stationarity, candidate_stationarity, dwd_stopping_profile
 import mnist_preprocessing
 from mnist_preprocessing import UnitPixelScaler
 import tune_mnist
@@ -1227,6 +1228,10 @@ def diagnostics(estimator, y=None):
         value = json_safe(getattr(estimator, name))
         if len(_canonical(value)) <= 32768:
             result[name] = value
+        elif name == 'base_diagnostics_' and isinstance(estimator, EnsembleKernelDWD):
+            # Preserve compact stop counts when detailed solver records exceed the receipt limit.
+            flags = json_safe(getattr(estimator, 'converged_', None))
+            result['base_stationarity'] = base_stationarity(value, flags, estimator.M)
     solver = _base_diagnostics(estimator).get('solver_diagnostics')
     if solver:
         result['solver_diagnostics'] = solver
@@ -2284,13 +2289,14 @@ class CheckpointedCV:
         candidates = list(ParameterGrid(candidate_grid))
         if not candidates:
             raise ValueError('At least one candidate is required')
-        expanded = []
+        expanded, profiles = [], []
         ancestors = _seed_ancestors(self.seed_parameter)
         for parameters in candidates:
             validate_seed_parameters(parameters, self.seed_parameter)
             candidate = clone(self.estimator)
             original = candidate.get_params(deep=True)
             candidate.set_params(**parameters)
+            profiles.append(dwd_stopping_profile(candidate, seeds=self.cv_seeds, seed_parameter=self.seed_parameter))
             changed = candidate.get_params(deep=True)
             if (any(changed.get(path) is not original[path] for path in ancestors)
                     or self.seed_parameter not in changed
@@ -2301,6 +2307,8 @@ class CheckpointedCV:
                                  {**parameters, self.seed_parameter: seed}.items()})
         raw = self._search_single_seed(expanded, stage=stage, _include_records=True)
         search = self._aggregate_seeds(candidates, raw, started)
+        if any(profiles):
+            self._stationarity_results(search.cv_results_, profiles, raw._fold_records_, self.cv_seeds)
         if search.work_summary_ is not None:
             search.work_summary_['search_call_wall_seconds'] = perf_counter() - call_started
             search.work_summary_['search_call_count'] = 1
@@ -2311,6 +2319,23 @@ class CheckpointedCV:
             return None
         return {'seeds': list(self.cv_seeds), 'seed_parameter': self.seed_parameter,
                 'aggregation_policy': _SEED_AGGREGATION_POLICY}
+
+    def _stationarity_results(self, results, profiles, records, seeds):
+        pairs_per_fold = []
+        if any(profile and profile['ovo'] for profile in profiles):
+            for train, _ in self.folds:
+                classes = len(np.unique(_comparison_labels(_discrete_training_labels(self.y[train]))))
+                pairs_per_fold.append(classes * (classes - 1) // 2)
+        coverage = []
+        for index, profile in enumerate(profiles):
+            if profile is None:
+                coverage.append(None)
+                continue
+            draws = [profile['seed']] if seeds is None else seeds
+            evaluations = ((seed, fold, records[index * len(draws) + si, fold])
+                           for si, seed in enumerate(draws) for fold in range(len(self.folds)))
+            coverage.append(candidate_stationarity(profile, pairs_per_fold, evaluations))
+        results['stationarity'] = coverage
 
     def _aggregate_seeds(self, candidates, raw, started):
         n_candidates, n_seeds, n_folds = len(candidates), len(self.cv_seeds), len(self.folds)
@@ -2407,10 +2432,12 @@ class CheckpointedCV:
                     missing, alias_paths, [len(v) for _, v in self.folds])
                 for saved in restored_sources:
                     sources.setdefault(saved['equivalent_fold']['key'], saved['task_sha256'])
-        work, records, seen = [], {}, set()
+        work, records, seen, profiles = [], {}, set(), []
         for candidate_index, parameters in enumerate(candidates):
             # Validate changed estimator parameters, including any newly unseeded setting.
             candidate = clone(self.estimator).set_params(**parameters)
+            if not _include_records:
+                profiles.append(dwd_stopping_profile(candidate))
             candidate_identity = _stable(candidate)
             if self.pair_recovery:
                 from pair_recovery import validate_supported
@@ -2529,6 +2556,8 @@ class CheckpointedCV:
                                  checkpoint_summary_=summary, work_summary_=work_summary)
         if _include_records:
             search._fold_records_ = records
+        elif any(profiles):
+            self._stationarity_results(results, profiles, records, None)
         if np.any(valid):
             index = int(max(np.flatnonzero(valid), key=lambda i: score_value(results, i)))
             search.best_index_, search.best_params_, search.best_score_ = index, results['params'][index], float(means[index])

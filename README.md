@@ -333,6 +333,26 @@ The search's `n_jobs` sets the number of CV workers. Its timed full-training
 refit runs in the calling process, where the scope sets one job and one
 native thread and the ensemble uses one base worker.
 
+For this binary pipeline, scikit-learn can also record how many base learners
+met the stationarity target and whether the final learner met it. Configure
+these scorers before fitting. The `refit` setting selects by accuracy.
+
+```python
+def stationary_bases(fitted, X, y):
+    return int(fitted.named_steps['ensemble'].converged_[:-1].sum())
+
+def stationary_final(fitted, X, y):
+    return int(fitted.named_steps['ensemble'].converged_[-1])
+
+search.set_params(scoring={'accuracy': 'accuracy', 'bases_met': stationary_bases,
+                           'final_met': stationary_final}, refit='accuracy')
+```
+
+Read `split0_test_accuracy`, `split0_test_bases_met` and `split0_test_final_met`
+in `cv_results_` for the first fold, and the corresponding columns for the
+other folds. The checkpointed binary and multiclass commands summarize all
+candidates and roles in `accumulated-cv.json`.
+
 This example stops on every fit error, including an expected
 single-class selection. For a broad search, use the checkpointed example
 below: it excludes `IneligibleSelectionError` and its `IneligibleSubsetError`
@@ -464,10 +484,14 @@ exceptions are recorded and stop the run; they are not assigned zero accuracy
 or replaced by fallback classifiers. `--error-score raise` stops on
 ineligible candidates too. An all-invalid search stops.
 
-The binary DWD and multiclass DWD commands optionally accept
-`--confirm-max-iter 300` to check a fixed shortlist at a larger iteration cap
-after the search is accepted. The cap must exceed the original cap, 100 by
-default. `--confirm-top-k` sets the shortlist limit, three by default and at
+The binary and multiclass DWD commands accept, for example,
+`--stopping optimality --max-iter 2000 --tol 1e-6` for all learners during
+the search and final refit. The defaults are objective-change stopping,
+100 updates per solver attempt and a stationarity tolerance of `1e-6`.
+
+Use `--confirm-max-iter` to check a fixed shortlist at a larger iteration cap
+after the search is accepted. Its value must exceed the chosen `--max-iter`.
+`--confirm-top-k` sets the shortlist limit, three by default and at
 least two. Confirmation uses the same folds and sampling seeds, with separate
 scores, diagnostics and checkpoints. It is disabled unless a cap is supplied;
 the SVM command does not provide this DWD diagnostic.
@@ -484,9 +508,8 @@ for cost, records and limits.
 The selected parameters and review decision are saved before fitting the
 pipeline on all training rows. The separate test set is scored only after
 acceptance and successful final fitting. Compact diagnostics are saved for
-each completed fold fit and the final refit. Reported objective stopping,
-iteration limits and optimality checks are distinct; the search does not
-change the default DWD objective tolerance (`1e-5`) or iteration cap (100).
+each completed fold fit and the final refit. The diagnostics distinguish
+objective-change stops, iteration limits and successful stationarity checks.
 The legacy `run_search_workflow` helper remains a nonresumable coarse/local
 workflow. It preserves all parent parameters during local refinement and
 retains a better coarse candidate when local results do not improve it.

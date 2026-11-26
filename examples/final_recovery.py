@@ -482,6 +482,9 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
                 lambda: evaluation_reporting.numerical_check_summary(refit['diagnostics']))
             refit['selection_composition'] = _optional_report(
                 lambda: evaluation_reporting.selection_composition(refit['diagnostics'], arrays[1]))
+            coverage = _optional_report(lambda: evaluation_reporting.refit_stationarity(model, refit['diagnostics']))
+            if coverage is not None:
+                refit['stationarity'] = coverage
             _immutable(output / 'refits' / (invocation + '.json'), refit)
             phase = 'held_out_scoring'
             _check_current(folder, parent, handoff, arrays, frozen_runtime=final_runtime)

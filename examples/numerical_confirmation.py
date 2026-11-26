@@ -94,6 +94,8 @@ def _slice_results(results, indices, parameters):
     selected = {'params': deepcopy(parameters)}
     if 'accuracy_evidence' in results:
         selected['accuracy_evidence'] = [deepcopy(results['accuracy_evidence'][index]) for index in indices]
+    if 'stationarity' in results:
+        selected['stationarity'] = [results['stationarity'][index] for index in indices]
     for key in results:
         if key in names or (key.startswith('split') and key.endswith('_test_score')):
             selected[key] = np.asarray(results[key])[indices].copy()
@@ -111,6 +113,8 @@ def _candidate_evidence(search, index, n_folds):
     for name in ('mean_fit_time', 'std_fit_time', 'mean_score_time', 'std_score_time'):
         if name in current:
             result[name] = float(current[name][index])
+    if 'stationarity' in current:
+        result['stationarity'] = current['stationarity'][index]
     seed = getattr(search, 'seed_results_', None)
     if seed is not None:
         result['seed_results'] = {
@@ -176,6 +180,20 @@ def _diagnostic_summary(evidence, max_iter):
 
     for item in evidence:
         visit(item['diagnostics'])
+    if evidence and all(item.get('stationarity') is not None for item in evidence):
+        # Detailed checkpoint attributes can be omitted for size. Use the fold
+        # inventory for the denominator and the compact stop evidence when present.
+        roles = [item['stationarity'][role] for item in evidence for role in ('bases', 'finals')]
+        for key, field in (('converged_true', 'met'), ('converged_false', 'missed'),
+                           ('converged_unknown', 'unknown')):
+            facts[key] = sum(row[field] for row in roles)
+        expected = sum(facts[key] for key in ('converged_true', 'converged_false', 'converged_unknown'))
+        for field in ('objective_tolerance', 'optimality', 'criterion_reached'):
+            facts[field + '_unknown'] = expected - facts[field + '_true'] - facts[field + '_false']
+        facts['learner_records'] = expected
+        reasons = Counter()
+        for row in roles:
+            reasons.update(row['termination_reasons'])
     return {**facts, 'termination_reasons': dict(sorted(reasons.items())),
             'interpretation': 'Reported facts only; cap sensitivity and stable accuracy do not establish convergence.'}
 

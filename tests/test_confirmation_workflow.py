@@ -68,7 +68,7 @@ class ConfirmationWorkflowTests(unittest.TestCase):
 
     def execute(self, folder, *, enabled=True, confirmation=None, resume=False,
                 seeds=(7, 13), refit_seed=97, reuse=True, jobs=1, grid=None,
-                original_hold=False):
+                original_hold=False, pipeline=None):
         grid = self.grid if grid is None else grid
         review = ({'state': 'needs_review', 'reasons': ['controlled coefficient hold'],
                    'stopping_reason': 'controlled coefficient hold'}
@@ -80,7 +80,7 @@ class ConfirmationWorkflowTests(unittest.TestCase):
         with patch.object(adaptive_search, 'next_search_stage', side_effect=proposals), \
                 contextlib.redirect_stdout(io.StringIO()):
             return adaptive_search.run_adaptive_search(
-                self.pipeline, grid, self.X, self.y, self.test_X, self.test_y,
+                self.pipeline if pipeline is None else pipeline, grid, self.X, self.y, self.test_X, self.test_y,
                 self.folds, folder, config=self.config, resume=resume, jobs=jobs,
                 numerical_confirmation=(self.confirmation if confirmation is None else confirmation)
                 if enabled else None, reuse_equivalent_folds=reuse, **seed_options)
@@ -128,6 +128,30 @@ class ConfirmationWorkflowTests(unittest.TestCase):
             self.assertNotIn(source + '.json', original)
         self.assertEqual(report['checkpoint_summary']['executed_folds'], 4)
         self.assertEqual(report['checkpoint_summary']['equivalent_reused_folds'], 4)
+        cv = json.loads((folder / 'accumulated-cv.json').read_text())['cv_results']
+        self.assertEqual(result['selection']['tied_best_candidate_indices'], [0, 1])
+        self.assertEqual(cv['rank_test_score'], [1, 1])
+        for index, summary in enumerate(cv['stationarity']):
+            cells = summary['evaluations']
+            self.assertEqual([(cell['seed'], cell['fold']) for cell in cells],
+                             [(7, 0), (7, 1), (13, 0), (13, 1)])
+            self.assertEqual([cell['accuracy_counts'] for cell in cells],
+                             [counts for seed in cv['accuracy_evidence'][index]['counts'] for counts in seed])
+            self.assertEqual(summary['settings']['max_iter'], 2)
+            self.assertEqual(summary['settings']['cv_seeds'], [7, 13])
+            self.assertEqual(summary['settings']['seed_parameter'], 'ensemble__random_state')
+            self.assertNotIn('seed', summary['settings'])
+            self.assertEqual(summary['settings']['obj_tol'], self.pipeline.named_steps['ensemble'].obj_tol)
+            self.assertEqual(summary['ineligible_evaluations'], 0)
+            self.assertEqual(sum(cell['equivalent_fold'] for cell in cells), 4 * index)
+            for role in ('bases', 'finals'):
+                self.assertEqual(summary[role]['termination_reasons'], {'max_iter': 4})
+                self.assertEqual(summary[role]['missed'], 4)
+                self.assertEqual(summary[role]['unknown'], 0)
+                self.assertEqual(summary[role]['residuals_reported'], 4)
+            self.assertEqual(report['shortlist'][index]['confirmation']['stationarity']['settings']['max_iter'], 4)
+        self.assertEqual(result['refit']['stationarity']['settings']['seed'], 97)
+        self.assertEqual(result['refit']['stationarity']['bases']['termination_reasons'], {'max_iter': 1})
 
     def test_default_disabled_adds_no_confirmation_files_or_manifest_option(self):
         folder = new_run_directory(self.root / 'disabled')
@@ -353,6 +377,9 @@ class ConfirmationWorkflowTests(unittest.TestCase):
         mirror = folder / 'numerical-confirmation.json'
         saved = mirror.read_bytes()
         mirror.unlink()
+        accumulated = folder / 'accumulated-cv.json'
+        saved_cv = json.loads(accumulated.read_text())
+        accumulated.unlink()
         with patch.object(cv_checkpoint, '_fit_fold', side_effect=AssertionError('completed CV fit')), \
                 patch.object(adaptive_search, 'clone', side_effect=AssertionError('completed final fit')), \
                 patch.object(adaptive_search, 'accuracy_score', side_effect=AssertionError('completed test scoring')):
@@ -361,6 +388,7 @@ class ConfirmationWorkflowTests(unittest.TestCase):
         self.assertIsNone(replay['model'])
         self.assertEqual(replay['completed'], result['completed'])
         self.assertEqual(mirror.read_bytes(), saved)
+        self.assertEqual(json.loads(accumulated.read_text()), saved_cv)
 
     def test_changed_confirmation_or_seed_identity_cannot_rewrite_completed_state(self):
         folder = new_run_directory(self.root / 'identity')
@@ -369,6 +397,9 @@ class ConfirmationWorkflowTests(unittest.TestCase):
                      for name in ('status.json', 'run.json', 'numerical-confirmation.json')}
         cases = ({'confirmation': NumericalConfirmationConfig(max_iter=5, top_k=2)},
                  {'confirmation': NumericalConfirmationConfig(max_iter=4, top_k=3)},
+                 {'pipeline': clone(self.pipeline).set_params(ensemble__max_iter=3)},
+                 {'pipeline': clone(self.pipeline).set_params(ensemble__stopping='optimality')},
+                 {'pipeline': clone(self.pipeline).set_params(ensemble__tol=1e-7)},
                  {'enabled': False}, {'seeds': (13, 7)}, {'refit_seed': 98})
         for options in cases:
             with self.subTest(options=options), \
@@ -438,6 +469,12 @@ class ConfirmationManualParityTests(unittest.TestCase):
                     exact_folds = np.asarray(expected, dtype=object).mean(axis=1)
                     expected = np.asarray(expected, dtype=float)
                     confirmed = report['cv_results']['confirmation']
+                    for entry in confirmed['stationarity']:
+                        expected_learners = (3 if multiclass else 1) * len(folds) * (len(seeds) if seeds else 1)
+                        for role in ('bases', 'finals'):
+                            counts = entry[role]
+                            self.assertEqual(counts['met'] + counts['missed'] + counts['unknown'], expected_learners)
+                            self.assertEqual(counts['unknown'], 0)
                     for fold in range(2):
                         np.testing.assert_array_equal(confirmed[f'split{fold}_test_score'],
                                                       np.asarray(exact_folds[:, fold], dtype=float))
@@ -475,9 +512,10 @@ class ConfirmationCommandLineTests(unittest.TestCase):
                     args = ['--data', 'unused.npz', '--run', '--no-cache', '--output-dir',
                             str(self.root / (module.__name__ + mode))]
                     if mode != 'disabled':
-                        args += ['--confirm-max-iter', '200']
+                        args += ['--confirm-max-iter', '200' if mode == 'default-shortlist' else '50']
                     if mode == 'explicit-shortlist':
-                        args += ['--confirm-top-k', '4']
+                        args += ['--confirm-top-k', '4', '--max-iter', '25',
+                                 '--stopping', 'optimality', '--tol', '2e-8']
                     if module is tune_mnist_multiclass:
                         args += ['--folds', '2', '--train-size', '20']
                     loader, values = self.loader_values(module)
@@ -486,12 +524,17 @@ class ConfirmationCommandLineTests(unittest.TestCase):
                             patch.object(adaptive_search, 'run_adaptive_search', return_value=held) as run, \
                             contextlib.redirect_stdout(io.StringIO()):
                         module.main(args)
+                    prefix = 'ovo__estimator__' if module is tune_mnist_multiclass else 'ensemble__'
+                    params = run.call_args.args[0].get_params()
+                    actual = tuple(params[prefix + key] for key in ('stopping', 'max_iter', 'tol'))
+                    self.assertEqual(actual, ('optimality', 25, 2e-8) if mode == 'explicit-shortlist'
+                                     else ('objective', 100, 1e-6))
                     policy = run.call_args.kwargs.get('numerical_confirmation')
                     if mode == 'disabled':
                         self.assertIsNone(policy)
                     else:
                         self.assertIsInstance(policy, NumericalConfirmationConfig)
-                        self.assertEqual(policy.max_iter, 200)
+                        self.assertEqual(policy.max_iter, 50 if mode == 'explicit-shortlist' else 200)
                         self.assertEqual(policy.top_k, 4 if mode == 'explicit-shortlist' else 3)
 
     def test_preview_counts_extra_confirmation_work_without_loading_data(self):
@@ -503,13 +546,15 @@ class ConfirmationCommandLineTests(unittest.TestCase):
                     with patch.object(module, loader) as load, \
                             patch.object(adaptive_search, 'run_adaptive_search') as run, \
                             contextlib.redirect_stdout(stream):
-                        module.main(['--confirm-max-iter', '200', *options])
+                        module.main(['--stopping', 'fixed', '--max-iter', '150', '--tol', '3e-7',
+                                     '--confirm-max-iter', '200', *options])
                     load.assert_not_called()
                     run.assert_not_called()
                     lines = [line for line in stream.getvalue().replace(',', '').splitlines()
                              if 'confirmation' in line.lower()]
                     self.assertTrue(any(str(extra_fits) in line and 'fits' in line for line in lines))
                     self.assertIn('125 candidates', stream.getvalue())
+                    self.assertIn('stopping=fixed, max_iter=150, tol=3e-07', stream.getvalue())
                     self.assertIn('Prepared only', stream.getvalue())
 
     def test_invalid_confirmation_options_fail_before_loading_data(self):
@@ -517,7 +562,10 @@ class ConfirmationCommandLineTests(unittest.TestCase):
                    ['--confirm-max-iter', '-1'], ['--confirm-max-iter', '100'],
                    ['--confirm-max-iter', '50'], ['--confirm-max-iter', '200', '--confirm-top-k', '1'],
                    ['--confirm-max-iter', '200', '--confirm-top-k', '0'],
-                   ['--confirm-max-iter', '1.5']]
+                   ['--confirm-max-iter', '1.5'], ['--max-iter', '300', '--confirm-max-iter', '200'],
+                   ['--max-iter', '200', '--confirm-max-iter', '200'], ['--max-iter', '0'],
+                   ['--stopping', 'validation'], ['--tol', '0'], ['--tol', '-1'],
+                   ['--tol', 'nan'], ['--tol', 'inf']]
         for module in (tune_mnist, tune_mnist_multiclass):
             loader, _ = self.loader_values(module)
             for options in invalid:

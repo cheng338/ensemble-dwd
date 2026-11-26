@@ -38,6 +38,7 @@ if EXAMPLES_DIRECTORY not in sys.path:
 from tune_mnist import (positive_int, add_seed_arguments, seed_search_options,
                         add_preprocessing_arguments, preprocessing_options,
                         report_seed_options, add_ratio_arguments, ratio_search_options,
+                        add_dwd_solver_arguments, dwd_solver_options,
                         add_confirmation_arguments, confirmation_search_options,
                         report_confirmation_options)
 from phase_threads import add_final_thread_argument, report_final_threads
@@ -183,6 +184,7 @@ def main(argv=None):
     add_final_thread_argument(parser)
     add_seed_arguments(parser)
     add_ratio_arguments(parser)
+    add_dwd_solver_arguments(parser)
     add_confirmation_arguments(parser)
     parser.add_argument('--data', type=Path, help='Local archive with separate training and test arrays.')
     parser.add_argument('--train-size', type=positive_int, default=6000,
@@ -233,6 +235,7 @@ def main(argv=None):
     report_final_threads(args.final_native_threads)
     seed_options = seed_search_options(parser, args)
     confirmation_options = confirmation_search_options(parser, args)
+    solver_options = dwd_solver_options(args)
     seed_count = len(seed_options.get('cv_seeds', (RANDOM_STATE,)))
     if args.resume and (not args.run or args.output_dir is None):
         parser.error('--resume requires --run and --output-dir.')
@@ -318,7 +321,7 @@ def main(argv=None):
         ('scale', preprocessor),
         ('ovo', OvOClassifier(EnsembleKernelDWD(
             M=5, theta=0.1, random_state=RANDOM_STATE, cache_dir=cache_dir,
-            store_base_estimators=False), n_jobs=1, prediction_batch_size=1024)),
+            store_base_estimators=False, **solver_options), n_jobs=1, prediction_batch_size=1024)),
     ])
     settings = {
         **provenance, 'digits': DIGITS, 'n_pairs': 45, 'fold_count': args.folds,

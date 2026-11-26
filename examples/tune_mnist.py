@@ -195,6 +195,28 @@ def ratio_search_options(parser, args, grid, *, prefix='ensemble__', regularizat
     return {'ratio_refinement': policy}
 
 
+def _stationarity_tolerance(value):
+    number = float(value)
+    if not np.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError('Stationarity tolerance must be finite and positive.')
+    return number
+
+
+def add_dwd_solver_arguments(parser):
+    parser.add_argument('--stopping', choices=('objective', 'optimality', 'fixed'), default='objective',
+                        help='Stopping rule for every base and final DWD learner (default: objective).')
+    parser.add_argument('--max-iter', type=positive_int, default=100,
+                        help='Maximum MM updates per solver attempt in the search and final refit (default: 100).')
+    parser.add_argument('--tol', type=_stationarity_tolerance, default=1e-6,
+                        help='Stationarity tolerance for convergence checks (default: 1e-6).')
+
+
+def dwd_solver_options(args):
+    print(f'DWD search and final refit use stopping={args.stopping}, max_iter={args.max_iter}, '
+          f'tol={args.tol}, obj_tol={EnsembleKernelDWD().obj_tol} for every learner.')
+    return {'stopping': args.stopping, 'max_iter': args.max_iter, 'tol': args.tol}
+
+
 def add_confirmation_arguments(parser):
     parser.add_argument('--confirm-max-iter', type=positive_int,
                         help='Optional DWD iteration cap for a separate shortlist confirmation; must exceed the original cap. Disabled by default.')
@@ -212,9 +234,8 @@ def confirmation_search_options(parser, args):
         confirmation = NumericalConfirmationConfig(
             max_iter=args.confirm_max_iter,
             top_k=3 if args.confirm_top_k is None else args.confirm_top_k)
-        baseline = EnsembleKernelDWD().max_iter
-        if confirmation.max_iter <= baseline:
-            raise ValueError(f'--confirm-max-iter must exceed the original DWD cap ({baseline}).')
+        if confirmation.max_iter <= args.max_iter:
+            raise ValueError(f'--confirm-max-iter must exceed the original DWD cap ({args.max_iter}).')
     except (TypeError, ValueError) as error:
         parser.error(str(error))
     return {'numerical_confirmation': confirmation}
@@ -540,6 +561,7 @@ def main(argv=None):
     add_final_thread_argument(parser)
     add_seed_arguments(parser)
     add_ratio_arguments(parser)
+    add_dwd_solver_arguments(parser)
     add_confirmation_arguments(parser)
     parser.add_argument('--data', type=Path, help='Local NumPy .npz archive.')
     parser.add_argument('--digits', type=int, nargs=2, default=(7, 9), metavar=('FIRST', 'SECOND'))
@@ -585,6 +607,7 @@ def main(argv=None):
     report_final_threads(args.final_native_threads)
     seed_options = seed_search_options(parser, args)
     confirmation_options = confirmation_search_options(parser, args)
+    solver_options = dwd_solver_options(args)
     seed_count = len(seed_options.get('cv_seeds', (42,)))
     if args.resume and (not args.run or args.output_dir is None):
         parser.error('--resume requires --run and --output-dir.')
@@ -636,7 +659,8 @@ def main(argv=None):
         args.cache_dir.resolve() if args.cache_dir is not None else run_dir / 'base-cache')
     pipeline = Pipeline([
         ('scale', preprocessor),
-        ('ensemble', EnsembleKernelDWD(M=5, theta=0.1, cache_dir=cache_dir, store_base_estimators=False)),
+        ('ensemble', EnsembleKernelDWD(M=5, theta=0.1, cache_dir=cache_dir,
+                                      store_base_estimators=False, **solver_options)),
     ])
     # Every adaptive stage uses these same training/validation rows.
     folds = list(StratifiedKFold(5, shuffle=True, random_state=42).split(X_train, y_train))
