@@ -24,27 +24,46 @@ from dwd._validation import (_PLAIN_REAL_TYPES, _SelectedTemporalObservations, _
 from ensemble_dwd._validation import _class_mask, _label_value
 
 
+def pipeline_terminal(estimator):
+    """Follow the final steps of sklearn pipelines and retain their parameter path."""
+    from sklearn.pipeline import Pipeline
+
+    path = []
+    visited = set()
+    while isinstance(estimator, Pipeline) and estimator.steps:
+        if id(estimator) in visited:
+            raise ValueError('A pipeline contains itself in its final-step chain.')
+        visited.add(id(estimator))
+        name, estimator = estimator.steps[-1]
+        path.append(name)
+    return estimator, path
+
+
+def ensemble_parameter_path(estimator):
+    """Resolve the terminal binary estimator and its sklearn parameter names."""
+    from ensemble_dwd import OvOClassifier
+
+    terminal, path = pipeline_terminal(estimator)
+    if isinstance(terminal, OvOClassifier):
+        binary, pair_path = pipeline_terminal(terminal.estimator)
+        return binary, [*path, 'estimator', *pair_path], terminal
+    return terminal, path, None
+
+
 def dwd_stopping_profile(estimator, *, seeds=None, seed_parameter=None):
     """Effective controls for an ensemble DWD fit, including its OvO wrapper."""
-    from sklearn.pipeline import Pipeline
-    from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
+    from ensemble_dwd import EnsembleKernelDWD
     from search_support import json_safe
 
-    seed_path = []
-    if isinstance(estimator, Pipeline) and estimator.steps:
-        step_name, estimator = estimator.steps[-1]
-        seed_path.append(step_name)
-    ovo = isinstance(estimator, OvOClassifier)
-    binary = estimator.estimator if ovo else estimator
+    binary, seed_path, ovo = ensemble_parameter_path(estimator)
     if not isinstance(binary, EnsembleKernelDWD):
         return None
-    if ovo:
-        seed_path.append('estimator')
-    profile = dict(ovo=ovo, M=binary.M, stopping=binary.stopping, max_iter=binary.max_iter,
+    profile = dict(ovo=ovo is not None, M=binary.M, stopping=binary.stopping, max_iter=binary.max_iter,
                    tol=binary.tol, obj_tol=binary.obj_tol)
     if seeds is not None:
         profile.update(cv_seeds=list(seeds), seed_parameter=seed_parameter)
-    if seeds is None or seed_parameter != '__'.join([*seed_path, 'random_state']):
+    if (seeds is None or not isinstance(seed_parameter, str)
+            or seed_parameter.split('__') != [*seed_path, 'random_state']):
         seed = binary.random_state
         if isinstance(seed, np.random.RandomState):
             seed = {'type': 'numpy.random.RandomState', 'state_hash': parameter_hash(seed.get_state())}
@@ -144,10 +163,10 @@ def candidate_stationarity(profile, pairs_per_fold, evaluations):
 
 def refit_stationarity(model, diagnostics):
     """Summarize the actual full-training refit independently of validation folds."""
-    profile = dwd_stopping_profile(model)
+    terminal, _ = pipeline_terminal(model)
+    profile = dwd_stopping_profile(terminal)
     if profile is None:
         return None
-    terminal = model.steps[-1][1] if hasattr(model, 'steps') else model
     pairs = len(terminal.pairs_) if profile['ovo'] else 1
     return dict(settings=profile, **fitted_stationarity(diagnostics, profile, pairs))
 

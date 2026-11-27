@@ -1459,6 +1459,15 @@ existing identity and row-equivalence checks within the confirmation context.
 
 The Python example API accepts
 `run_adaptive_search(..., numerical_confirmation=NumericalConfirmationConfig(max_iter=300, top_k=3))`.
+For nested scikit-learn pipelines, set `AdaptiveSearchConfig.prefix` to the
+full parameter path of the terminal ensemble. For example, a pipeline whose
+last step is `inner`, ending in a binary classifier named `dwd`, uses
+`inner__dwd__`. An OvO step named `ovo` with a binary pipeline ending in
+`dwd` uses `ovo__estimator__dwd__`. Fold diagnostics, the two confirmation
+budgets and the full-training refit all report that learner or its fitted
+OvO pairs. A DWD used for preprocessing has a separate budget and cannot
+serve as the target of this confirmation. Use step names that the scikit-learn
+`__` parameter separator resolves unambiguously to the intended learner.
 `NumericalConfirmationConfig` is available from `examples/adaptive_search.py`.
 Its `max_iter` is required; `top_k` defaults to three. Omit
 `numerical_confirmation` to retain the workflow without this diagnostic.

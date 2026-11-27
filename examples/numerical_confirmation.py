@@ -18,7 +18,7 @@ from sklearn.base import clone
 
 from cv_checkpoint import CheckpointError, CheckpointedCV
 from ensemble_dwd import EnsembleKernelDWD
-from evaluation_reporting import base_stationarity
+from evaluation_reporting import base_stationarity, ensemble_parameter_path
 from search_support import _io_path, bare_parameters, json_safe
 from search_support import score_value, score_ranks, exact_accuracy_available
 
@@ -43,7 +43,7 @@ def _target_path(search_config):
     if not isinstance(prefix, str) or (prefix and not prefix.endswith('__')):
         raise ValueError('The DWD parameter prefix must be empty or end in __.')
     path = prefix[:-2] if prefix else ''
-    if path and any(not part for part in path.split('__')):
+    if prefix and any(not part for part in path.split('__')):
         raise ValueError('The DWD parameter prefix contains an empty component.')
     return path
 
@@ -69,18 +69,22 @@ def validate_confirmation(pipeline, initial_grid, search_config, confirmation):
     if conflicts:
         raise ValueError('Confirmation cannot tune max_iter or replace its estimator path: '
                          + ', '.join(sorted(conflicts)))
-    parameters = pipeline.get_params(deep=True)
     path = _target_path(search_config)
-    target = parameters.get(path) if path else pipeline
-    if type(target) is not EnsembleKernelDWD:
-        raise ValueError('Confirmation requires an exact EnsembleKernelDWD at the configured prefix.')
+    target, terminal_path, _ = ensemble_parameter_path(pipeline)
+    exposed = pipeline.get_params(deep=True).get(path) if path else pipeline
+    cap_parameter = search_config.prefix + 'max_iter'
+    # sklearn routes each component of the full key. Joining step names can
+    # alias another branch when a step name ends with an underscore.
+    if (type(target) is not EnsembleKernelDWD or exposed is not target
+            or cap_parameter.split('__') != [*terminal_path, 'max_iter']):
+        raise ValueError('Confirmation requires the configured prefix to identify the terminal EnsembleKernelDWD.')
     baseline = target.max_iter
     if (isinstance(baseline, (bool, np.bool_)) or not isinstance(baseline, Integral)
             or baseline < 1):
         raise ValueError('The original DWD max_iter must be a positive integer.')
     if confirmation.max_iter <= baseline:
         raise ValueError('The confirmation max_iter must be strictly larger than the original cap.')
-    return json_safe({'parameter': search_config.prefix + 'max_iter',
+    return json_safe({'parameter': cap_parameter,
                       'max_iter': baseline, 'confirmation_max_iter': confirmation.max_iter,
                       'stopping': target.stopping, 'obj_tol': target.obj_tol,
                       'tol': target.tol, 'acceleration': target.acceleration,

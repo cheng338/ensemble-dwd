@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from joblib import hash as parameter_hash
 import numpy as np
+from sklearn.feature_selection import SelectFromModel
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -19,7 +20,8 @@ if EXAMPLES not in sys.path:
 from adaptive_search import AdaptiveSearchConfig
 from cv_checkpoint import CheckpointError, diagnostics
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
-from evaluation_reporting import candidate_stationarity, dwd_stopping_profile, fitted_stationarity
+from evaluation_reporting import (candidate_stationarity, dwd_stopping_profile,
+                                  fitted_stationarity, refit_stationarity)
 from search_support import json_safe
 from numerical_confirmation import (NumericalConfirmationConfig, _diagnostic_summary,
                                     compare_rankings, run_numerical_confirmation,
@@ -56,6 +58,78 @@ class DerivedDWD(EnsembleKernelDWD):
 
 
 class ConfirmationPolicyTests(unittest.TestCase):
+    def test_nested_binary_and_ovo_reports_use_the_fitted_learners_and_full_seed_path(self):
+        X = np.arange(24.).reshape(-1, 1)
+        for ovo in (False, True):
+            with self.subTest(ovo=ovo):
+                y = np.arange(len(X)) % (3 if ovo else 2)
+                binary = Pipeline([('scale', StandardScaler()), ('dwd', EnsembleKernelDWD(
+                    M=1, theta=1., sv_selection_ratio=1., max_iter=2, stopping='fixed', random_state=17))])
+                predictor = OvOClassifier(binary) if ovo else binary
+                model = Pipeline([('inner', Pipeline([('predict', predictor)]))])
+                prefix = 'inner__predict__' + ('estimator__' if ovo else '') + 'dwd__'
+                profile = dwd_stopping_profile(model, seeds=[1, 2], seed_parameter=prefix + 'random_state')
+                self.assertEqual(profile['ovo'], ovo)
+                self.assertNotIn('seed', profile)
+                other = dwd_stopping_profile(model, seeds=[1, 2], seed_parameter='other__random_state')
+                self.assertEqual(other['seed'], 17)
+                confirmation = validate_confirmation(model, {}, AdaptiveSearchConfig(prefix=prefix),
+                                                      NumericalConfirmationConfig(4))
+                self.assertEqual(confirmation['parameter'], prefix + 'max_iter')
+                model.fit(X, y)
+                facts = diagnostics(model, y)
+                refit = refit_stationarity(model, facts)
+                if ovo:
+                    self.assertEqual(len(facts['pairwise_estimators']), 3)
+                    for pair, child, row in zip(predictor.pairs_, predictor.estimators_,
+                                                facts['pairwise_estimators'], strict=True):
+                        pair_y = np.where(y[np.isin(y, pair)] == pair[0], 1, -1)
+                        self.assertEqual(row['diagnostics'], diagnostics(child.named_steps['dwd'], pair_y))
+                else:
+                    self.assertEqual(facts, diagnostics(binary.named_steps['dwd'], y))
+                pairs = 3 if ovo else 1
+                for role in ('bases', 'finals'):
+                    self.assertEqual(refit[role]['termination_reasons'], {'max_iter': pairs})
+                summary = _diagnostic_summary([{'diagnostics': [facts]}], 2)
+                self.assertEqual(summary['iteration_counts_reported'], 2 * pairs)
+                self.assertEqual(summary['iteration_cap_reached'], 2 * pairs)
+
+    def test_confirmation_targets_the_reported_terminal_not_a_preprocessing_estimator(self):
+        shared = EnsembleKernelDWD(max_iter=2)
+        model = Pipeline([('select', SelectFromModel(shared)), ('predict', shared)])
+        config = NumericalConfirmationConfig(4)
+        with self.assertRaisesRegex(ValueError, 'terminal EnsembleKernelDWD'):
+            validate_confirmation(model, {}, AdaptiveSearchConfig(prefix='select__estimator__'), config)
+        accepted = validate_confirmation(model, {}, AdaptiveSearchConfig(prefix='predict__'), config)
+        self.assertEqual(accepted['parameter'], 'predict__max_iter')
+        exposed = {**model.get_params(deep=True), 'predict': EnsembleKernelDWD(max_iter=2)}
+        with patch.object(model, 'get_params', return_value=exposed), self.assertRaisesRegex(
+                ValueError, 'terminal EnsembleKernelDWD'):
+            validate_confirmation(model, {}, AdaptiveSearchConfig(prefix='predict__'), config)
+
+    def test_ambiguous_underscore_path_routes_to_the_preprocessor(self):
+        earlier = EnsembleKernelDWD(max_iter=2, random_state=11)
+        final = EnsembleKernelDWD(max_iter=3, random_state=17)
+        selector = SelectFromModel(earlier, importance_getter='final_estimator_.intercept_', threshold=-1)
+        model = Pipeline([('a', Pipeline([('_wrap', selector)])),
+                          ('a_', Pipeline([('wrap', OvOClassifier(final))]))])
+        prefix = 'a___wrap__estimator__'
+        seed_parameter = prefix + 'random_state'
+        # The flattened key exists, but set_params splits it as a / _wrap.
+        model.set_params(**{prefix + 'max_iter': 7, seed_parameter: 53})
+        self.assertEqual((earlier.max_iter, earlier.random_state), (7, 53))
+        self.assertEqual((final.max_iter, final.random_state), (3, 17))
+        with self.assertRaisesRegex(ValueError, 'terminal EnsembleKernelDWD'):
+            validate_confirmation(model, {}, AdaptiveSearchConfig(prefix=prefix), NumericalConfirmationConfig(9))
+        profile = dwd_stopping_profile(model, seeds=[1, 2], seed_parameter=seed_parameter)
+        self.assertEqual(profile['seed'], final.random_state)
+
+    def test_confirmation_rejects_an_empty_component_in_a_nonempty_prefix(self):
+        leaf = EnsembleKernelDWD(max_iter=2)
+        for model in (leaf, Pipeline([('', leaf)])):
+            with self.subTest(model=type(model)), self.assertRaisesRegex(ValueError, 'empty component'):
+                validate_confirmation(model, {}, AdaptiveSearchConfig(prefix='__'), NumericalConfirmationConfig(4))
+
     def test_extended_tolerance_survives_profile_and_candidate_json(self):
         value = np.nextafter(np.longdouble(1), np.longdouble(2))
         model = pipeline().set_params(ensemble__tol=value)

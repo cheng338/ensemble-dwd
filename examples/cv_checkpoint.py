@@ -57,7 +57,7 @@ from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
 from ensemble_dwd._validation import _class_mask, _label_value
 from dwd._validation import _comparison_labels, _discrete_training_labels, exact_sparse_uint64_target
 from work_reporting import summarize_records
-from evaluation_reporting import base_stationarity, candidate_stationarity, dwd_stopping_profile
+from evaluation_reporting import base_stationarity, candidate_stationarity, dwd_stopping_profile, pipeline_terminal
 import mnist_preprocessing
 from mnist_preprocessing import UnitPixelScaler
 import tune_mnist
@@ -1212,7 +1212,8 @@ def diagnostics(estimator, y=None):
     if isinstance(estimator, CandidateEvaluator):
         estimator = getattr(estimator, 'estimator_', estimator.estimator)
     if hasattr(estimator, 'steps') and estimator.steps:
-        estimator = estimator.steps[-1][1]
+        # Keep the one-step diagnostic adapter for pipeline-like estimators.
+        estimator, _ = pipeline_terminal(estimator.steps[-1][1])
     result = {}
     names = ('n_iter_', 'total_iterations_', 'iterations_per_attempt_', 'converged_',
              'criterion_reached_', 'objective_tolerance_met_', 'optimality_met_', 'fit_status_',
