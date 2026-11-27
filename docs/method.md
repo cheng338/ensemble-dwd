@@ -1413,6 +1413,13 @@ cap may leave no additional updates to run. The report retains learner
 stopping diagnostics so this case is distinguished from use of the larger
 budget. Stable CV scores do not establish solver convergence or optimality.
 
+For each budget, `iteration_cap_reached` counts learners whose reported
+iteration count reached or exceeded that cap. Read it alongside
+`iteration_counts_reported` and `learner_records` to see how many learners
+had usable iteration evidence. A learner that meets its stopping criterion
+on the last permitted update counts as reaching the cap and retains its
+actual termination reason.
+
 The original and confirmation scores remain separate. Confirmation compares
 the relative ranking and exact score ties among the frozen candidates, matching
 the original candidate-ranking rule. The search's boundary tie tolerance does

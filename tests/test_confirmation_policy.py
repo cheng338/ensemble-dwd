@@ -17,7 +17,7 @@ EXAMPLES = str(Path(__file__).resolve().parents[1] / 'examples')
 if EXAMPLES not in sys.path:
     sys.path.insert(0, EXAMPLES)
 from adaptive_search import AdaptiveSearchConfig
-from cv_checkpoint import CheckpointError
+from cv_checkpoint import CheckpointError, diagnostics
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
 from evaluation_reporting import candidate_stationarity, dwd_stopping_profile, fitted_stationarity
 from search_support import json_safe
@@ -206,6 +206,77 @@ class ConfirmationPolicyTests(unittest.TestCase):
         self.assertEqual(report['objective_tolerance_true'], 4)
         self.assertEqual(report['iteration_cap_reached'], 2)
         self.assertEqual(report['termination_reasons'], {'max_iter': 2, 'objective_tolerance': 4})
+
+    def test_iteration_cap_counts_match_across_checkpoint_compaction(self):
+        cap = 3
+        model = EnsembleKernelDWD(M=15, max_iter=cap)
+        model.final_estimator_ = SimpleNamespace(n_iter_=cap, termination_reason_='max_iter')
+        for early in (0, 4):
+            with self.subTest(early=early):
+                model.n_iter_ = np.array([cap - 1] * early + [cap] * (16 - early))
+                model.base_diagnostics_ = [
+                    {'n_iter': int(n), 'termination_reason': 'objective_tolerance',
+                     'objective_tolerance_met': True, 'optimality_met': False, 'criterion_reached': True}
+                    for n in model.n_iter_[:-1]]
+                full = diagnostics(model)
+                self.assertIn('base_diagnostics_', full)
+                for record in model.base_diagnostics_:
+                    record['padding'] = 'x' * 2400
+                compact = diagnostics(model)
+                self.assertNotIn('base_diagnostics_', compact)
+                self.assertEqual(compact['n_iter_'], model.n_iter_.tolist())
+                for wrapper in (full, compact):
+                    report = _diagnostic_summary([{'diagnostics': [wrapper]}], cap)
+                    self.assertEqual(report['iteration_cap_reached'], 16 - early)
+                    self.assertEqual(report['iteration_counts_reported'], 16)
+                    self.assertEqual(report['learner_records'], 16)
+                    self.assertEqual(report['termination_reasons'], {'objective_tolerance': 15, 'max_iter': 1})
+                    for flag in ('objective_tolerance', 'optimality', 'criterion_reached'):
+                        self.assertEqual(report[flag + '_unknown'], 16 if wrapper is compact else 1)
+                pairs = {'pairwise_estimators': [{'diagnostics': w} for w in (full, compact)]}
+                combined = _diagnostic_summary([{'diagnostics': [[pairs]]}], cap)
+                self.assertEqual(combined['iteration_cap_reached'], 2 * (16 - early))
+                self.assertEqual(combined['iteration_counts_reported'], 32)
+
+    def test_oversized_iteration_vector_preserves_baseline_cap_and_coverage(self):
+        cap = 3
+        model = EnsembleKernelDWD(M=np.int16(32767), max_iter=cap)
+        count = int(model.M)
+        model.n_iter_ = np.repeat(cap, count + 1)
+        model.n_iter_[0] -= 1
+        model.base_diagnostics_ = [{'n_iter': int(n)} for n in model.n_iter_[:-1]]
+        model.final_estimator_ = SimpleNamespace(n_iter_=cap)
+        compact = diagnostics(model)
+        self.assertNotIn('base_diagnostics_', compact)
+        self.assertNotIn('n_iter_', compact)
+        self.assertEqual(compact['base_iteration_cap'], {'max_iter': cap, 'reached': count - 1})
+        evidence = [{'diagnostics': [compact]}]
+        report = _diagnostic_summary(evidence, cap)
+        self.assertEqual(report['iteration_cap_reached'], count)
+        self.assertEqual(report['iteration_counts_reported'], count + 1)
+        other = _diagnostic_summary(evidence, cap + 1)
+        self.assertEqual(other['iteration_counts_reported'], 1)
+        self.assertEqual(other['iteration_cap_reached'], 0)
+        del compact['base_iteration_cap']  # An older receipt can lack both sources.
+        older = _diagnostic_summary(evidence, cap)
+        self.assertEqual(older['iteration_counts_reported'], 1)
+        self.assertEqual(older['learner_records'], count + 1)
+        self.assertEqual(older['iteration_cap_reached'], 1)
+
+    def test_legacy_receipt_counts_subsets_when_base_iterations_are_missing(self):
+        wrapper = {'subset_sizes': [9] * 15, 'converged_': [True] * 11 + [False] * 5,
+                   'final_estimator': {'n_iter_': 2, 'converged_': False}}
+        evidence = [{'diagnostics': [wrapper]}]
+        for keep_iterations in (False, True):
+            if keep_iterations:
+                wrapper['n_iter_'] = [2] * 16
+            report = _diagnostic_summary(evidence, 2)
+            self.assertEqual(report['learner_records'], 16)
+            self.assertEqual(report['iteration_counts_reported'], 16 if keep_iterations else 1)
+            self.assertEqual(report['iteration_cap_reached'], 16 if keep_iterations else 1)
+            self.assertEqual(report['converged_true'], 11)
+            self.assertEqual(report['converged_false'], 5)
+            self.assertEqual(report['converged_unknown'], 0)
 
     def run_mock(self, before, after, folder, *, resume=False):
         original = pipeline()

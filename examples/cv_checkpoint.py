@@ -1231,7 +1231,16 @@ def diagnostics(estimator, y=None):
         elif name == 'base_diagnostics_' and isinstance(estimator, EnsembleKernelDWD):
             # Preserve compact stop counts when detailed solver records exceed the receipt limit.
             flags = json_safe(getattr(estimator, 'converged_', None))
-            result['base_stationarity'] = base_stationarity(value, flags, estimator.M)
+            count = int(estimator.M)
+            result['base_stationarity'] = base_stationarity(value, flags, count)
+            if 'n_iter_' not in result and hasattr(estimator, 'n_iter_'):
+                # Both detailed records and the iteration vector exceeded the limit.
+                # The last entry belongs to the separately recorded final learner.
+                iterations = np.asarray(estimator.n_iter_)
+                if iterations.shape == (count + 1,) and iterations.dtype.kind in 'iu':
+                    result['base_iteration_cap'] = {
+                        'max_iter': int(estimator.max_iter),
+                        'reached': int(np.count_nonzero(iterations[:-1] >= estimator.max_iter))}
     solver = _base_diagnostics(estimator).get('solver_diagnostics')
     if solver:
         result['solver_diagnostics'] = solver

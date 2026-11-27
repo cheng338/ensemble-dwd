@@ -18,6 +18,7 @@ from sklearn.base import clone
 
 from cv_checkpoint import CheckpointError, CheckpointedCV
 from ensemble_dwd import EnsembleKernelDWD
+from evaluation_reporting import base_stationarity
 from search_support import _io_path, bare_parameters, json_safe
 from search_support import score_value, score_ranks, exact_accuracy_available
 
@@ -136,7 +137,40 @@ def _diagnostic_summary(evidence, max_iter):
              'objective_tolerance_false': 0, 'objective_tolerance_unknown': 0,
              'optimality_true': 0, 'optimality_false': 0, 'optimality_unknown': 0,
              'criterion_reached_true': 0, 'criterion_reached_false': 0,
-             'criterion_reached_unknown': 0, 'iteration_cap_reached': 0}
+             'criterion_reached_unknown': 0, 'iteration_cap_reached': 0,
+             'iteration_counts_reported': 0}
+
+    def count_iterations(iterations):
+        if isinstance(iterations, Integral) and not isinstance(iterations, (bool, np.bool_)) and iterations >= 0:
+            facts['iteration_counts_reported'] += 1
+            facts['iteration_cap_reached'] += int(iterations >= max_iter)
+
+    def visit_omitted_bases(wrapper):
+        iterations = wrapper.get('n_iter_')
+        if not isinstance(iterations, (list, tuple)):
+            iterations = ()
+        compact = wrapper.get('base_stationarity')
+        if compact is None:
+            # Older receipts retain one subset per base even when both detailed
+            # learner records and the iteration vector exceed the size limit.
+            subsets = wrapper.get('subset_sizes')
+            count = len(subsets) if isinstance(subsets, (list, tuple)) else max(0, len(iterations) - 1)
+            compact = base_stationarity((), wrapper.get('converged_'), count)
+        count = sum(compact[key] for key in ('met', 'missed', 'unknown'))
+        for key, field in (('met', 'true'), ('missed', 'false'), ('unknown', 'unknown')):
+            facts['converged_' + field] += compact[key]
+        reasons.update(compact['termination_reasons'])
+        facts['learner_records'] += count
+        for field in ('objective_tolerance', 'optimality', 'criterion_reached'):
+            facts[field + '_unknown'] += count
+        if len(iterations) == count + 1:
+            for value in iterations[:-1]:
+                count_iterations(value)
+        else:
+            saved = wrapper.get('base_iteration_cap', {})
+            if saved.get('max_iter') == max_iter:
+                facts['iteration_counts_reported'] += count
+                facts['iteration_cap_reached'] += saved['reached']
 
     def visit(value):
         if isinstance(value, (list, tuple, np.ndarray)):
@@ -151,8 +185,11 @@ def _diagnostic_summary(evidence, max_iter):
             for item in value['pairwise_estimators']:
                 visit(item.get('diagnostics', {}))
             return
-        if 'base_diagnostics_' in value or 'final_estimator' in value:
-            visit(value.get('base_diagnostics_', []))
+        if 'base_diagnostics_' in value or 'final_estimator' in value or 'base_stationarity' in value:
+            if 'base_diagnostics_' in value:
+                visit(value['base_diagnostics_'])
+            else:
+                visit_omitted_bases(value)
             visit(value.get('final_estimator', {}))
             return
         relevant = ('n_iter', 'n_iter_', 'termination_reason', 'termination_reason_',
@@ -174,9 +211,7 @@ def _diagnostic_summary(evidence, max_iter):
             flag = value.get(field + '_', value.get(field))
             suffix = ('true' if flag else 'false') if isinstance(flag, (bool, np.bool_)) else 'unknown'
             facts[prefix + '_' + suffix] += 1
-        iterations = value.get('n_iter_', value.get('n_iter'))
-        if isinstance(iterations, Integral) and not isinstance(iterations, (bool, np.bool_)):
-            facts['iteration_cap_reached'] += int(iterations >= max_iter)
+        count_iterations(value.get('n_iter_', value.get('n_iter')))
 
     for item in evidence:
         visit(item['diagnostics'])
