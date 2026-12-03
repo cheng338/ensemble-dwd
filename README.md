@@ -1,15 +1,34 @@
-# Ensemble kernel Distance Weighted Discrimination
+# Overview
 
-Chang Cheng's ensemble method fits kernel DWD classifiers on disjoint subsets
-of the binary training data. For each training row it averages the learners'
-raw signed decision scores. It selects the rows with the smallest absolute
-mean scores and fits a fresh kernel DWD classifier on them. This final fit
-predicts new observations. The implementation grew out of Cheng's research
-scripts for Chapter 5 of his Purdue dissertation. [Cheng (2026), *Ensemble Kernel Distance-Weighted Discrimination and Supervised Nonnegative Matrix Factorization for Classification*](https://doi.org/10.25394/PGS.34548831.v1).
+`ensemble-dwd` implements Chang Cheng's ensemble kernel Distance Weighted
+Discrimination (DWD) method for binary and multiclass classification.
+The package grew out of the research scripts for Chapter 5 of his Purdue dissertation.
 
-Copyright 2026 Chang Cheng. **All Rights Reserved.** A software license for
-Ensemble DWD has not yet been selected or granted. Its DWD dependency
-has separate licenses for its project code and bundled material. [Rights notice in `LICENSE`](LICENSE) · [Software citation in `CITATION.cff`](CITATION.cff).
+The package includes two ensemble DWD classifiers and an SVM comparator.
+
+- **Binary ensemble kernel DWD** (`EnsembleKernelDWD`) fits kernel DWD models
+  on disjoint subsets. For each training row, it averages the models' raw signed
+  scores. It selects the rows with the smallest absolute mean scores and fits
+  a fresh kernel DWD model on those rows to predict new observations.
+- **Multiclass ensemble kernel DWD**
+  (`OvOClassifier(EnsembleKernelDWD(...))`) fits one binary ensemble per class
+  pair and predicts by a one-versus-one maximum-wins vote.
+- **Ensemble kernel SVM comparator** (`EnsembleKernelSVM`) averages decision
+  scores from SVMs fitted on disjoint subsets. It selects training rows whose
+  signed margins are closest to one and fits a final SVC on those rows.
+
+Chapter 5 describes the four-stage ensemble DWD method.
+
+> Cheng, Chang (2026). *Ensemble Kernel Distance-Weighted Discrimination and
+> Supervised Nonnegative Matrix Factorization for Classification* [Doctoral
+> dissertation, Purdue University]. Purdue University Graduate School.
+> [https://doi.org/10.25394/PGS.34548831.v1](https://doi.org/10.25394/PGS.34548831.v1)
+
+See [CITATION.cff](CITATION.cff) for citation details.
+
+Copyright 2026 Chang Cheng. **All Rights
+Reserved.** A software license has not yet been selected or granted. See
+[LICENSE](LICENSE).
 
 ## Installation
 
@@ -126,4 +145,5 @@ named files there, including the root `LICENSE` and `CITATION.cff`.
 
 Kernel DWD fitting comes from Chang Cheng's fork of `slicersalt/dwd`, originally
 authored by Iain Carmichael with upstream maintenance by David Allemang and
-Kitware. [Maintained fork](https://github.com/cheng338/dwd) · [Upstream source](https://github.com/slicersalt/dwd).
+Kitware. The DWD dependency has separate licenses for its project code and
+bundled material. [Maintained fork](https://github.com/cheng338/dwd) · [Upstream source](https://github.com/slicersalt/dwd).
