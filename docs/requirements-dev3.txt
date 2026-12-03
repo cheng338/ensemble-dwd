@@ -1,0 +1,3 @@
+# Tagged development pair: DWD 2.0.3.dev3 and Ensemble DWD 0.4.2.dev3.
+dwd @ https://github.com/cheng338/dwd/archive/66e492e1564fdf515f42a62cc64764461290ab05.zip
+ensemble-dwd @ https://github.com/cheng338/ensemble-dwd/archive/f00429ce7b8c78b534d7fe60cc94070c82a8336b.zip

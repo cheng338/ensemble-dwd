@@ -53,6 +53,19 @@ The DWD release has a native wheel for standard x86-64 Windows CPython 3.12
 and a portable wheel for Python 3.11+. For a staged install or a local wheel
 build, see [the release recipes in `docs/dwd-compatibility.md`](docs/dwd-compatibility.md#staged-release-installation).
 
+### Install the tagged development pair
+
+Download [requirements-dev3.txt](docs/requirements-dev3.txt) and run this
+command from the directory containing the file in a fresh Python environment.
+
+```shell
+python -m pip install -r requirements-dev3.txt
+```
+
+Pip fetches DWD 2.0.3.dev3 and Ensemble 0.4.2.dev3 from their exact GitHub
+commits. The default DWD build requires a C compiler and linker. For a portable
+build, set `DWD_BUILD_ACCEL=0` in your environment before running pip.
+
 ### Install this checkout
 
 Development Ensemble 0.4.2.dev3 requires `dwd>=2.0.3.dev3,<2.1`. Place the
