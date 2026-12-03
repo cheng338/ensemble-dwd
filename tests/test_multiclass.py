@@ -2,6 +2,7 @@
 
 import itertools
 import os
+import warnings
 import pickle
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import joblib
 import numpy as np
+from sklearn import config_context, get_config, set_config
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import sparse
 from sklearn.base import BaseEstimator, ClassifierMixin, clone, is_classifier
@@ -71,6 +73,14 @@ class RecordingBinary(ClassifierMixin, BaseEstimator):
         distances = abs(np.asarray(X)[:, 0, None] - self.centers_[None, :])
         distances[:, 1] += self.offset
         return self.classes_[np.argmin(distances, axis=1)]
+
+
+class ConfigRecordingBinary(RecordingBinary):
+    def fit(self, X, y):
+        self.memory_ = get_config()["working_memory"]
+        self.warning_filters_id_ = id(warnings.filters)
+        set_config(working_memory=self.memory_ + 1)
+        return super().fit(X, y)
 
 
 class RecordingScaler(StandardScaler):
@@ -190,6 +200,19 @@ class MulticlassContractTests(unittest.TestCase):
             self.assertEqual(sum(child.batch_lengths_), 2 * len(self.X))
         assert_array_equal(small.predict(self.X[:1]), self.y[:1])
 
+    def test_numpy_integer_batch_size_preserves_each_pairs_query_rows(self):
+        query = np.tile(self.X, (13, 1))[:300]
+        model = self.estimator(prediction_batch_size=64).fit(self.X, self.y)
+        expected = model.vote_counts(query)
+        for size in (np.int8(64), np.uint8(64)):
+            with self.subTest(dtype=size.dtype):
+                model.set_params(prediction_batch_size=size)
+                for child in model.estimators_:
+                    child.batch_lengths_.clear()
+                assert_array_equal(model.vote_counts(query), expected)
+                for child in model.estimators_:
+                    self.assertEqual(child.batch_lengths_, [64, 64, 64, 64, 44])
+
     def test_classifier_tags_clone_and_nested_parameters_support_stratified_cv(self):
         model = self.estimator()
         self.assertTrue(is_classifier(model))
@@ -244,6 +267,80 @@ class MulticlassContractTests(unittest.TestCase):
         assert_array_equal(parallel.vote_counts(self.X), serial.vote_counts(self.X))
         restored = pickle.loads(pickle.dumps(parallel))
         assert_array_equal(restored.predict(self.X), serial.predict(self.X))
+
+    def test_pair_workers_inherit_current_config_and_isolate_each_child(self):
+        for backend in ("threading", "loky"):
+            with self.subTest(backend=backend), joblib.parallel_config(backend=backend, n_jobs=2):
+                model = OvOClassifier(ConfigRecordingBinary(), n_jobs=None)
+                for memory in (37, 61):
+                    with config_context(working_memory=memory):
+                        model.fit(self.X, self.y)
+                        self.assertEqual(get_config()["working_memory"], memory)
+                        self.assertEqual([m.memory_ for m in model.estimators_], [memory] * 3)
+                        if backend == "threading":
+                            self.assertEqual({m.warning_filters_id_ for m in model.estimators_},
+                                             {id(warnings.filters)})
+
+    def test_single_effective_pair_worker_preserves_caller_context(self):
+        for jobs in (1, None):
+            with (self.subTest(jobs=jobs), config_context(working_memory=37),
+                  joblib.parallel_config(backend="threading", n_jobs=1)):
+                model = OvOClassifier(ConfigRecordingBinary(), n_jobs=jobs).fit(self.X, self.y)
+                self.assertEqual([m.memory_ for m in model.estimators_], [37, 38, 39])
+                self.assertEqual(get_config()["working_memory"], 40)
+
+    def test_backend_can_dispatch_workers_with_one_requested_job(self):
+        class FixedSizePool(joblib.parallel.ThreadingBackend):
+            def effective_n_jobs(self, n_jobs):
+                return 2
+
+        with config_context(working_memory=37), joblib.parallel_config(backend=FixedSizePool()):
+            model = OvOClassifier(ConfigRecordingBinary()).fit(self.X, self.y)
+            self.assertEqual([m.memory_ for m in model.estimators_], [37] * 3)
+            self.assertEqual(get_config()["working_memory"], 37)
+
+    def test_fixed_process_pool_sees_private_memmap_edits_with_one_requested_job(self):
+        class FixedSizeProcesses(joblib.parallel.LokyBackend):
+            def effective_n_jobs(self, n_jobs):
+                return 2
+
+        X = self.X.astype(np.float64)
+        expected_y = (self.y + 1) % 3
+        serial = self.estimator().fit(X + 1000, expected_y)
+        with tempfile.TemporaryDirectory() as directory:
+            x_path, y_path = (Path(directory) / n for n in ("x.npy", "y.npy"))
+            np.save(x_path, X)
+            np.save(y_path, self.y)
+            private_X = np.load(x_path, mmap_mode="c")
+            private_y = np.load(y_path, mmap_mode="c")
+            try:
+                private_X += 1000
+                private_y[:] = expected_y
+                with joblib.parallel_config(backend=FixedSizeProcesses(), inner_max_num_threads=1):
+                    fitted = self.estimator().fit(private_X, private_y)
+            finally:
+                del private_X, private_y
+        for actual, expected in zip(fitted.estimators_, serial.estimators_, strict=True):
+            self.assertNotEqual(actual.fit_pid_, os.getpid())
+            assert_array_equal(actual.X_, expected.X_)
+            assert_array_equal(actual.y_, expected.y_)
+
+    def test_serial_and_thread_fits_do_not_inspect_external_array_owners(self):
+        data = self.X.astype(np.float64)
+
+        class Buffer:
+            __array_interface__ = data.__array_interface__
+
+            @property
+            def base(self):
+                raise AssertionError("array owner was inspected during a shared-memory fit")
+
+        view = np.asarray(Buffer())
+        expected = self.estimator().fit(data, self.y)
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs), joblib.parallel_config(backend="threading" if jobs == 2 else "loky"):
+                model = self.estimator(n_jobs=jobs).fit(view, self.y)
+                assert_array_equal(model.predict(data), expected.predict(data))
 
     def test_memmap_transposes_deliver_exact_training_rows_to_processes(self):
         reference = self.X.astype(np.float64)
@@ -406,6 +503,21 @@ class MulticlassContractTests(unittest.TestCase):
                 model = OvOClassifier(RecordingBinary(prediction=prediction)).fit(self.X, self.y)
                 with self.assertRaises((ValueError, TypeError)):
                     model.predict(self.X)
+
+    def test_signed_vote_boundaries_and_generic_labels(self):
+        model = self.estimator().fit(self.X, self.y)
+        query = self.X[:2]
+        for dtype in (np.int8, '>i8', np.float64, object):
+            with self.subTest(dtype=dtype):
+                for child in model.estimators_:
+                    child.predict = lambda X: np.array([1, -1], dtype=dtype)
+                assert_array_equal(model.vote_counts(query), [[2, 1, 0], [0, 1, 2]])
+        for value in (0, -128, 127):
+            with self.subTest(value=value), np.errstate(all='raise'):
+                model.estimators_[0].predict = lambda X: np.array([1, value], dtype=np.int8)
+                with self.assertRaisesRegex(ValueError, 'labels -1 or \\+1') as error:
+                    model.vote_counts(query)
+                self.assertIn('While predicting OVO pair (0, 1).', error.exception.__notes__)
 
     def test_invalid_options_and_estimators_fail_before_leaving_fitted_state(self):
         invalid = {"n_jobs": [0, True, 1.5, "2"],

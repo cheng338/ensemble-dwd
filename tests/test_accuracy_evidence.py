@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from scipy.sparse import csr_matrix
 from runtime_test_support import synthetic_runtime
 from sklearn.base import BaseEstimator, ClassifierMixin
 
@@ -79,6 +80,13 @@ class AccuracyEvidenceTests(unittest.TestCase):
         scalar = {'params': [{}, {}], 'mean_test_score': [.123456, .123457],
                   'split0_test_score': [.123456, .123457]}
         self.assertEqual(ranked_valid_indices(scalar).tolist(), [1, 0])
+
+    def test_sparse_multilabel_subset_accuracy_keeps_scalar_result_only(self):
+        actual = csr_matrix([[1, 0], [0, 1]])
+        predicted = csr_matrix([[1, 0], [1, 1]])
+        model = SimpleNamespace(eligible_=True, predict=lambda X: predicted)
+        self.assertEqual(eligible_accuracy(model, None, actual), .5)
+        self.assertIsNone(model.accuracy_counts_)
 
     def test_unequal_folds_keep_equal_fold_then_seed_weighting(self):
         item = evidence([[1, 1], [2, 0]], [[2, 3], [2, 3]])

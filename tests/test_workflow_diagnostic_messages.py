@@ -19,6 +19,7 @@ import evaluation_reporting
 import final_recovery
 import phase_threads
 import search_support
+import stage_reporting
 import work_reporting
 
 
@@ -305,6 +306,7 @@ def test_adaptive_optional_failures_commit_and_replay_once(workflow, monkeypatch
 
 @pytest.mark.parametrize(("boundary", "primary_type", "state"), [
     ("snapshot", ValueError, "failed"), ("mirror", KeyboardInterrupt, "interrupted"),
+    ("eligibility_snapshot", ValueError, "failed"), ("eligibility_mirror", KeyboardInterrupt, "interrupted"),
 ])
 def test_failed_adaptive_fit_retains_primary_during_work_publication(
     workflow, monkeypatch, boundary, primary_type, state,
@@ -316,6 +318,7 @@ def test_failed_adaptive_fit_retains_primary_during_work_publication(
     real_fit = PhaseSurface.fit
     real_aggregate = adaptive_search.aggregate_work_summaries
     real_write = adaptive_search.write_json_atomic
+    real_eligibility = adaptive_search.aggregate_eligibility
 
     class UnprintableWorkError(OSError):
         def __str__(self):
@@ -335,15 +338,24 @@ def test_failed_adaptive_fit_retains_primary_during_work_publication(
         return real_aggregate(*args, **kw)
 
     def write(path, payload, **kw):
-        if (fit_failed and boundary == "mirror" and path.name == "work-summary.json"
-                and payload.get("state") == state):
+        if (fit_failed and payload.get("state") == state and (
+                (boundary == "mirror" and path.name == "work-summary.json") or
+                (boundary == "eligibility_mirror" and path.name == "eligibility-summary.json"))):
             faults.append(boundary)
             raise UnprintableWorkError()
         return real_write(path, payload, **kw)
 
+    def eligibility(*args, **kw):
+        if fit_failed and boundary == "eligibility_snapshot":
+            faults.append(boundary)
+            raise UnprintableWorkError()
+        return real_eligibility(*args, **kw)
+
     monkeypatch.setattr(PhaseSurface, "fit", fit)
     monkeypatch.setattr(adaptive_search, "aggregate_work_summaries", aggregate)
+    monkeypatch.setattr(adaptive_search, "aggregate_eligibility", eligibility)
     monkeypatch.setattr(adaptive_search, "write_json_atomic", write)
+    monkeypatch.setattr(stage_reporting, "write_json_atomic", write)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         error = raised(lambda: workflow.run(budget=1))

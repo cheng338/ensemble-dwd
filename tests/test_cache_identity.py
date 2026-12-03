@@ -158,16 +158,10 @@ class ArtifactSnapshotTests(unittest.TestCase):
     def test_loaded_accelerator_and_known_unavailable_state_are_distinct(self):
         snapshot = identity._ArtifactSnapshot(self.roots)
         snapshot.check()
-        module = types.ModuleType("dwd._residual_accel")
-        module.__file__ = str(self.roots["dwd"] / "_residual_accel.pyd")
-        module.evaluate = lambda: None
-        compiled = types.SimpleNamespace(_ACCEL=module)
-        native = types.SimpleNamespace(_native_supported=lambda: True)
-        modules = {"dwd._compiled_residual": compiled, "dwd._native_residual": native}
-        with patch.object(identity.importlib, "import_module", side_effect=modules.__getitem__):
-            loaded, _ = identity._accelerator_state(snapshot)
-            compiled._ACCEL = None  # File still exists, but the import was unavailable.
-            unavailable, _ = identity._accelerator_state(snapshot)
+        origin = str(self.roots["dwd"] / "_residual_accel.pyd")
+        loaded = identity._accelerator_state(snapshot, (origin, True, (object(),)))
+        # The on-disk artifact still exists when the optional binding declined.
+        unavailable = identity._accelerator_state(snapshot, (None, True, ()))
         self.assertTrue(loaded["available"])
         self.assertEqual(loaded["sha256"], snapshot.native_digests()["dwd/_residual_accel.pyd"])
         self.assertFalse(unavailable["available"])
@@ -175,28 +169,22 @@ class ArtifactSnapshotTests(unittest.TestCase):
         self.assertNotEqual(loaded, unavailable)
 
     def test_unknown_or_external_loaded_accelerator_is_rejected(self):
+        external = self.folder / "external.pyd"
+        foreign = self.roots["ensemble_dwd"] / "foreign.pyd"
+        external.write_bytes(b"external")
+        foreign.write_bytes(b"another package")
         snapshot = identity._ArtifactSnapshot(self.roots)
         snapshot.check()
-        module = types.ModuleType("dwd._residual_accel")
-        module.evaluate = lambda: None
-        compiled = types.SimpleNamespace(_ACCEL=module)
-        native = types.SimpleNamespace(_native_supported=lambda: True)
-        modules = {"dwd._compiled_residual": compiled, "dwd._native_residual": native}
-        with patch.object(identity.importlib, "import_module", side_effect=modules.__getitem__):
-            with self.assertRaisesRegex(identity._CacheIdentityError, "origin"):
-                identity._accelerator_state(snapshot)
-            external = self.folder / "external.pyd"
-            external.write_bytes(b"external")
-            module.__file__ = str(external)
+        for path in (external, foreign, self.roots["dwd"] / "__init__.py"):
             with self.assertRaisesRegex(identity._CacheIdentityError, "outside"):
-                identity._accelerator_state(snapshot)
+                identity._accelerator_state(snapshot, (str(path), True, (object(),)))
 
     def test_runtime_availability_change_disables_current_process_reuse(self):
         process = identity._ProcessIdentity()
-        first = ({"available": False}, 1)
-        second = ({"available": True}, 2)
+        first = (None, True, ())
+        second = (str(self.roots["dwd"] / "_residual_accel.pyd"), True, (object(),))
         with patch.object(identity, "_package_roots", return_value=self.roots), patch.object(
-                identity, "_accelerator_state", side_effect=[first, second]):
+                identity, "_residual_observation", side_effect=[first, second]):
             self.assertFalse(process.get()["accelerator"]["available"])
             with self.assertRaisesRegex(identity._CacheIdentityError, "accelerator changed"):
                 process.get()
@@ -204,9 +192,28 @@ class ArtifactSnapshotTests(unittest.TestCase):
             process.get()
 
     def test_runtime_import_failure_is_explicit_bypass(self):
-        with patch.object(identity.importlib, "import_module", side_effect=ImportError("broken")):
+        with patch.object(identity, "_residual_observation", side_effect=ImportError("broken")):
             with self.assertRaisesRegex(identity._CacheIdentityError, "identity is unavailable"):
                 identity._ProcessIdentity().get()
+
+    def test_same_artifact_and_equal_looking_replacement_refuse_until_restart(self):
+        class Token:
+            def __eq__(self, other):
+                return True
+
+        process = identity._ProcessIdentity()
+        origin = str(self.roots["dwd"] / "_residual_accel.pyd")
+        first = (origin, True, (Token(),))
+        second = (origin, True, (Token(),))
+        with patch.object(identity, "_package_roots", return_value=self.roots), patch.object(
+                identity, "_residual_observation", side_effect=[first, first, second, first]):
+            saved, binding = process.get(include_observation=True)
+            self.assertIs(binding, first)
+            self.assertEqual(saved, process.get())
+            with self.assertRaisesRegex(identity._CacheIdentityError, "accelerator changed"):
+                process.get()
+            with self.assertRaisesRegex(identity._CacheIdentityError, "accelerator changed"):
+                process.get()
 
     def test_cache_module_import_anchors_metadata_before_first_cached_fit(self):
         # Load the real identity code under an isolated alias and fixture DWD
@@ -215,10 +222,10 @@ class ArtifactSnapshotTests(unittest.TestCase):
         source.write_bytes(Path(identity.__file__).read_bytes())
         fake_dwd = types.ModuleType("dwd")
         fake_dwd.__file__ = str(self.roots["dwd"] / "__init__.py")
-        modules = {"dwd": fake_dwd,
-                   "dwd._compiled_residual": types.SimpleNamespace(_ACCEL=None),
-                   "dwd._native_residual": types.SimpleNamespace(_native_supported=lambda: False)}
-        spec = importlib.util.spec_from_file_location("isolated_cache_identity", source)
+        provider = types.ModuleType("dwd.runtime")
+        provider.residual_runtime_observation_v1 = lambda: (None, False, ())
+        modules = {"dwd": fake_dwd, "dwd.runtime": provider}
+        spec = importlib.util.spec_from_file_location("ensemble_dwd.isolated_cache_identity", source)
         probe = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, modules):
             spec.loader.exec_module(probe)

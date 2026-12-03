@@ -1,16 +1,20 @@
 """Cache identity follows the effective base execution policy."""
 
+from collections import OrderedDict, defaultdict
+from pathlib import Path
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+from joblib import Parallel, delayed, parallel_config
+from joblib.parallel import ThreadingBackend
 from threadpoolctl import threadpool_limits
 
 from ensemble_dwd import EnsembleKernelDWD
 from ensemble_dwd._cache import _cached_base_stage
-from ensemble_dwd._parallel_base import eligibility
+from ensemble_dwd._parallel_base import eligibility, kernel_jobs
 
 
 def _background(call):
@@ -34,6 +38,11 @@ def _background(call):
 
 def _constant_kernel(X, Y):
     return np.ones((len(X), len(Y)))
+
+
+class MisleadingOptions(dict):
+    def get(self, key, default=None):
+        return 1 if key == 'n_jobs' else super().get(key, default)
 
 
 class ParallelCacheIdentityTests(unittest.TestCase):
@@ -139,6 +148,142 @@ class ParallelCacheIdentityTests(unittest.TestCase):
         self.assertTrue(background[1])
         self.assertEqual(main[2], background[2])
         self.assertTrue(all("base_execution_resolved" not in params for params in observed))
+
+    def test_cache_records_actual_implicit_kernel_width_in_each_base_path(self):
+        widths = []
+
+        def capture(directory, key_data, compute, **kwargs):
+            widths.append(key_data["provenance"]["kernel_jobs"])
+            return _cached_base_stage(directory, key_data, compute, **kwargs)
+
+        def fit(jobs):
+            with parallel_config(backend='threading', n_jobs=jobs):
+                return self._base_result(self.model())
+
+        with patch("ensemble_dwd.estimator._runtime_provenance", return_value={"native": 1}), \
+                patch("ensemble_dwd.estimator._cached_base_stage", side_effect=capture), \
+                patch.object(EnsembleKernelDWD, "_base_stage", return_value={"value": 1}):
+            main = fit(2)
+            self.assertTrue(fit(3)[1])
+            background = _background(lambda: fit(2))
+            self.assertFalse(background[1])
+            self.assertTrue(_background(lambda: fit(2))[1])
+            self.assertNotEqual(main[2], background[2])
+        self.assertEqual(widths, [1, 1, 2, 2])
+
+    def test_custom_backend_keeps_its_dispatch_and_bypasses_cache(self):
+        class CappedBackend(ThreadingBackend):
+            def effective_n_jobs(self, n_jobs):
+                return min(2, super().effective_n_jobs(n_jobs))
+
+        model = self.model()
+        with parallel_config(backend=CappedBackend(), n_jobs=4), \
+                patch.object(EnsembleKernelDWD, "_base_stage", return_value={"value": 1}):
+            self.assertFalse(eligibility(model, {}, EnsembleKernelDWD._make_estimator)[0])
+            _, hit, key, reason = self._base_result(model)
+            self.assertFalse(hit)
+            self.assertIsNone(key)
+            self.assertIn("custom kernel joblib dispatch", reason)
+
+    def test_narrow_relative_kernel_request_resolves_two_actual_jobs(self):
+        from dwd.gen_kern_dwd import KernGDWD
+
+        caller = threading.get_ident()
+        observed = []
+        original = KernGDWD.fit
+        count = np.int8(-128)
+        model = self.model(M=1, theta=1., kernel='laplacian', kernel_kws={'n_jobs': count}, base_jobs=2)
+
+        def fitted(child, *args, **kwargs):
+            if threading.get_ident() != caller:
+                width = kernel_jobs(child.kernel_kws)
+                self.assertEqual(width, 2)
+                barrier = threading.Barrier(2)
+
+                def rendezvous():
+                    barrier.wait(timeout=10)
+                    return threading.get_ident()
+
+                observed.extend(Parallel(n_jobs=width)(delayed(rendezvous)() for _ in range(2)))
+            return original(child, *args, **kwargs)
+
+        # 129 + 1 - 128 is two. Only the reported topology is synthetic.
+        with patch('joblib._parallel_backends.cpu_count', return_value=129), \
+                parallel_config(backend='threading', n_jobs=count), patch.object(KernGDWD, 'fit', fitted):
+            self.assertEqual(kernel_jobs({}), 2)
+            self.assertEqual(kernel_jobs({}, private_base=True), 1)
+            self.assertEqual(kernel_jobs({'n_jobs': count}, private_base=True), 2)
+            self.assertFalse(model.fit(self.X, self.y).cache_hit_)
+            self.assertTrue(model.fit(self.X, self.y).cache_hit_)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(len(set(observed)), 2)
+        self.assertIs(type(model.kernel_kws['n_jobs']), np.int8)
+
+    def test_overridden_stock_backend_retains_its_own_integer_protocol(self):
+        backend = ThreadingBackend()
+        def custom_count(request):
+            raise AssertionError("A custom resolver must not be probed for a cache or base worker")
+
+        backend.effective_n_jobs = custom_count
+        with parallel_config(backend=backend, n_jobs=np.int8(-128)):
+            self.assertIsNone(kernel_jobs({}))
+            self.assertIsNone(kernel_jobs({'n_jobs': np.int8(-128)}, private_base=True))
+
+    def test_custom_mapping_cannot_reuse_threaded_laplacian_scores_inline(self):
+        X = np.array([0., .02, .04, .06, .08, .10, .12, .14, 1000., 1000.01])[:, None]
+        y = np.array([0, 1, 0, 1, 0, 1, 0, 1, 0, 0])
+        for options in (MisleadingOptions(n_jobs=2), MisleadingOptions()):
+            with self.subTest(options=options), np.errstate(under='raise'):
+                model = self.model(M=1, theta=1., sv_selection_ratio=.6, kernel='laplacian',
+                                   gamma=1., kernel_kws=options, base_jobs=1, random_state=42, max_iter=2)
+                with parallel_config(backend='sequential'), self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                    model.fit(X, y)
+                with parallel_config(backend='threading', n_jobs=2):
+                    for _ in range(2):
+                        model.fit(X, y)
+                        self.assertFalse(model.cache_hit_)
+                        self.assertIsNone(model.cache_key_)
+                        self.assertIn('custom kernel keyword mapping', model.cache_status_)
+                with parallel_config(backend='sequential'), self.assertRaisesRegex(FloatingPointError, 'underflow'):
+                    model.fit(X, y)
+        self.assertFalse(list(Path(self.directory.name).rglob('*.joblib')))
+
+    def test_custom_kernel_mapping_keeps_uncached_base_fits_on_caller(self):
+        X = np.array([0., 0., .1, .1, .2, .2, 1000., 1000.])[:, None]
+        y = np.tile([0, 1], 4)
+        model = self.model(M=2, theta=.5, sv_selection_ratio=.35, kernel='laplacian',
+                           gamma=1., kernel_kws=MisleadingOptions(n_jobs=2), base_jobs=2,
+                           random_state=0, max_iter=2, cache_dir=None)
+        with parallel_config(backend='threading', n_jobs=2), np.errstate(under='raise'):
+            model.fit(X, y)
+            self.assertEqual(model.base_execution_['effective_jobs'], 1)
+
+    def test_only_recognized_maps_with_plain_keys_are_inspected_for_dispatch(self):
+        class UnreadableOptions(dict):
+            def get(self, *args):
+                raise AssertionError("custom lookup")
+            def values(self):
+                raise AssertionError("custom values")
+            def __iter__(self):
+                raise AssertionError("custom iteration")
+
+        class CustomKey(str):
+            pass
+
+        model = self.model()
+        customized = OrderedDict(n_jobs=2)
+        customized.get = UnreadableOptions().get
+        for options in (UnreadableOptions(n_jobs=1), {CustomKey('n_jobs'): 1}, customized):
+            self.assertIsNone(kernel_jobs(options))
+            self.assertFalse(eligibility(model, options, EnsembleKernelDWD._make_estimator)[0])
+            with patch.object(EnsembleKernelDWD, "_base_stage", return_value={"value": 1}):
+                _, hit, key, reason = self._base_result(model, options)
+            self.assertFalse(hit)
+            self.assertIsNone(key)
+            self.assertIn('custom kernel keyword mapping', reason)
+        for options in (dict(n_jobs=1), OrderedDict(n_jobs=1), defaultdict(int, n_jobs=1)):
+            self.assertEqual(kernel_jobs(options), 1)
+            self.assertTrue(eligibility(model, options, EnsembleKernelDWD._make_estimator)[0])
 
     def test_instance_custom_factory_bypasses_cache(self):
         model = self.model()

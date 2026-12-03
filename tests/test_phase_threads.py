@@ -111,6 +111,45 @@ class WorkerSurface(PhaseSurface):
 
 
 class PhaseHelperTests(unittest.TestCase):
+    def test_timed_final_model_caps_known_binary_prediction_workers_on_clone(self):
+        families = (phase_threads.EnsembleKernelDWD, phase_threads.KernGDWD, phase_threads.KernGDWDCV)
+        inherited = tuple(type('Inherited' + cls.__name__, (cls,), {}) for cls in families)
+        for cls in (*families, *inherited):
+            with self.subTest(cls=cls):
+                candidate = cls()
+                candidate.set_params(prediction_jobs=2)
+                selected = clone(candidate)
+                receipt = phase_threads.configure_final_model(selected)
+                self.assertEqual(receipt['worker_parameters']['prediction_jobs'], 1)
+                self.assertEqual(selected.prediction_jobs, 1)
+                self.assertEqual(candidate.prediction_jobs, 2)
+
+    def test_timing_unavailable_for_subclass_without_verifiable_worker_control(self):
+        class Hidden(phase_threads.EnsembleKernelDWD):
+            def __init__(self):
+                super().__init__(prediction_jobs=2)
+
+        class Forced(phase_threads.EnsembleKernelDWD):
+            def predict(self, X):
+                return super().predict(X, prediction_jobs=2)
+
+        for model in (Hidden(), Forced(prediction_jobs=2)):
+            receipt = phase_threads.configure_final_model(clone(model))
+            self.assertIsNone(receipt['estimator_workers'])
+            self.assertIn('prediction worker', receipt['prediction_timing_unavailable'])
+            self.assertEqual(model.prediction_jobs, 2)
+
+    def test_final_multiclass_timing_pins_prediction_workers_on_clone(self):
+        template = Pipeline([('ovo', phase_threads.OvOClassifier(
+            WorkerSurface(base_jobs=3), n_jobs=4, prediction_jobs=2))])
+        selected = clone(template)
+        receipt = phase_threads.configure_final_model(selected)
+        self.assertEqual(selected['ovo'].prediction_jobs, 1)
+        self.assertEqual(template['ovo'].prediction_jobs, 2)
+        self.assertEqual(receipt['worker_parameters'], {
+            'ovo__n_jobs': 1, 'ovo__prediction_jobs': 1,
+            'ovo__estimator__n_jobs': 1, 'ovo__estimator__base_jobs': 1})
+
     def test_dynamic_clone_hook_cannot_change_a_shared_component(self):
         class SharedModel:
             def __init__(self):

@@ -9,12 +9,10 @@ Observed external native dependencies are identified separately at cache use.
 """
 
 import hashlib
-import importlib
 import json
 import os
 from pathlib import Path
 import threading
-import types
 
 import dwd
 
@@ -112,27 +110,46 @@ class _ArtifactSnapshot:
                 if _is_native(path)}
 
 
-def _accelerator_state(snapshot):
-    compiled = importlib.import_module("dwd._compiled_residual")
-    native = importlib.import_module("dwd._native_residual")
-    accelerator = compiled._ACCEL
-    identity = {"available": accelerator is not None,
-                "native_screen_supported": bool(native._native_supported()),
+def _residual_observation():
+    from dwd.runtime import residual_runtime_observation_v1
+
+    try:
+        observation = residual_runtime_observation_v1()
+    except ValueError as error:
+        raise _CacheIdentityError(str(error)) from error
+    if type(observation) is not tuple or len(observation) != 3:
+        raise _CacheIdentityError("malformed residual runtime observation")
+    origin, supported, tokens = observation
+    if (type(supported) is not bool or type(tokens) is not tuple
+            or (origin is None and tokens)
+            or (origin is not None and (type(origin) is not str or not origin
+                                        or "\x00" in origin or not tokens))):
+        raise _CacheIdentityError("malformed residual runtime observation")
+    return origin, supported, tokens
+
+
+def _same_residual_observation(left, right):
+    first, second = left[2], right[2]
+    return (left[:2] == right[:2] and len(first) == len(second)
+            and all(a is b for a, b in zip(first, second)))
+
+
+def _accelerator_state(snapshot, observation):
+    origin, supported, _ = observation
+    identity = {"available": origin is not None,
+                "native_screen_supported": supported,
                 "artifact": None, "sha256": None}
-    if accelerator is not None:
-        if not isinstance(accelerator, types.ModuleType) or not callable(getattr(accelerator, "evaluate", None)):
-            raise _CacheIdentityError("loaded accelerator identity is unavailable")
-        origin = getattr(accelerator, "__file__", None)
-        if not isinstance(origin, (str, os.PathLike)) or not origin:
-            raise _CacheIdentityError("loaded accelerator origin is unavailable")
-        origin = Path(origin).resolve(strict=True)
-        matches = [name for name, (path, _) in snapshot.files.items()
-                   if _is_native(path) and path.resolve() == origin]
+    if origin is not None:
+        try:
+            origin = Path(origin).resolve(strict=True)
+            matches = [name for name, (path, _) in snapshot.files.items()
+                       if name.startswith("dwd/") and _is_native(path) and path.resolve() == origin]
+        except (OSError, ValueError, RuntimeError) as error:
+            raise _CacheIdentityError("loaded accelerator artifact is unavailable") from error
         if len(matches) != 1:
             raise _CacheIdentityError("loaded accelerator is outside the identified package artifacts")
         identity.update(artifact=matches[0], sha256=snapshot.digests[matches[0]])
-    # Object identity is only an in-process guard; never put it in a cache key.
-    return identity, id(accelerator)
+    return identity
 
 
 def _package_roots():
@@ -155,28 +172,30 @@ class _ProcessIdentity:
                 self.failure = (str(error) if isinstance(error, _CacheIdentityError)
                                 else "package artifacts are unreadable; restart required")
 
-    def get(self):
+    def get(self, *, include_observation=False):
         with self.lock:
             if self.failure is not None:
                 raise _CacheIdentityError(self.failure)
             try:
                 # Import the optional implementation before capturing its files.
                 # None is a known portable fallback, not an unknown identity.
-                importlib.import_module("dwd._compiled_residual")
+                observation = _residual_observation()
                 roots = _package_roots()
                 if self.snapshot is None:
                     self.snapshot = _ArtifactSnapshot(roots)
                 elif self.snapshot.roots != roots:
                     raise _CacheIdentityError("package origins changed in this process; restart required")
                 digest = self.snapshot.check()
-                accelerator = _accelerator_state(self.snapshot)
+                accelerator = _accelerator_state(self.snapshot, observation)
                 if self.accelerator is None:
-                    self.accelerator = accelerator
-                elif accelerator != self.accelerator:
+                    self.accelerator = (accelerator, observation)
+                elif (accelerator != self.accelerator[0]
+                      or not _same_residual_observation(observation, self.accelerator[1])):
                     raise _CacheIdentityError("accelerator changed in this process; restart required")
-                return {"artifacts_sha256": digest,
-                        "native_artifacts": self.snapshot.native_digests(),
-                        "accelerator": dict(accelerator[0])}
+                identity = {"artifacts_sha256": digest,
+                            "native_artifacts": self.snapshot.native_digests(),
+                            "accelerator": dict(accelerator)}
+                return (identity, observation) if include_observation else identity
             except (OSError, ImportError, AttributeError, _CacheIdentityError) as error:
                 self.failure = (str(error) if isinstance(error, _CacheIdentityError)
                                 else "native runtime identity is unavailable; restart required")
@@ -188,5 +207,5 @@ class _ProcessIdentity:
 _PROCESS_IDENTITY = _ProcessIdentity(anchor=True)
 
 
-def _package_identity():
-    return _PROCESS_IDENTITY.get()
+def _package_identity(*, include_observation=False):
+    return _PROCESS_IDENTITY.get(include_observation=include_observation)

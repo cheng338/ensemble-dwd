@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from joblib import hash as parameter_hash
 from runtime_test_support import synthetic_runtime
 from sklearn.base import clone
 from sklearn.model_selection import StratifiedKFold
@@ -19,6 +20,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 if str(EXAMPLES) not in sys.path:
     sys.path.insert(0, str(EXAMPLES))
 import cv_checkpoint as checkpoint
+from evaluation_reporting import aggregate_eligibility
 
 
 class CustomDWD(EnsembleKernelDWD):
@@ -392,11 +394,24 @@ class EquivalentFoldReuseTests(unittest.TestCase):
             pairs = fold['pairwise_estimators']
             self.assertEqual(len(pairs), 3)
             self.assertTrue(all(pair['diagnostics']['selected_size'] == 5 for pair in pairs))
+        self.assertEqual(actual.checkpoint_summary_['candidate_sampling_seeds'], [42, 42])
+
+    def test_single_seed_summary_reads_configured_grid_and_replacement_estimators(self):
+        state = np.random.RandomState(42)
+        state.random_sample(5)
+        digest = parameter_hash(state.get_state())
+        replacement = pipeline('svm').named_steps['model'].set_params(random_state=state)
+        with self.session(estimator=pipeline('dwd')) as store:
+            result = store.search([{'model__random_state': [np.int64(7)]},
+                                   {'model': [replacement]}])
+        self.assertEqual(result.checkpoint_summary_['candidate_sampling_seeds'],
+                         [7, {'type': 'numpy.random.RandomState', 'state_hash': digest}])
+        self.assertEqual(parameter_hash(state.get_state()), digest)
 
     def test_reuse_across_stages_has_no_alias_chains_and_resume_runs_no_fits(self):
         with self.session(estimator=pipeline('svm')) as store:
-            store.search({'model__sv_selection_ratio': [.875]}, stage='initial')
-            store.search({'model__sv_selection_ratio': [.88]}, stage='refine-1')
+            first = store.search({'model__sv_selection_ratio': [.875]}, stage='initial')
+            second = store.search({'model__sv_selection_ratio': [.88]}, stage='refine-1')
             third = store.search({'model__sv_selection_ratio': [.89]}, stage='refine-2')
         sources = {row['task_sha256'] for _, row in self.receipts() if 'equivalent_reuse' not in row}
         self.assertEqual(len(sources), 2)
@@ -410,6 +425,15 @@ class EquivalentFoldReuseTests(unittest.TestCase):
         self.assertEqual(resumed.checkpoint_summary_['reused_folds'], 2)
         self.assertEqual(resumed.checkpoint_summary_['executed_folds'], 0)
         self.assertEqual(resumed.checkpoint_summary_['equivalent_reused_folds'], 2)
+        self.assertEqual(resumed.checkpoint_summary_['eligibility'], third.checkpoint_summary_['eligibility'])
+        totals = aggregate_eligibility(stage.checkpoint_summary_['eligibility']
+                                      for stage in (first, second, resumed))
+        self.assertEqual(totals['candidates'], {
+            'evaluated': 3, 'fully_eligible': 3, 'excluded': 0,
+            'by_cause': {'ineligible_subset': 0, 'ineligible_selection': 0}})
+        self.assertEqual(totals['evaluations'], {
+            'committed': 6, 'eligible': 6, 'ineligible': 0,
+            'by_cause': {'ineligible_subset': 0, 'ineligible_selection': 0}})
 
     def test_completed_source_survives_interruption_before_alias_commit(self):
         real_write = checkpoint._write_receipt

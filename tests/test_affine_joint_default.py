@@ -79,7 +79,7 @@ def test_dependency_typeerror_retains_cause_and_has_no_retry(monkeypatch, policy
         raise original
 
     monkeypatch.setattr(estimator_module, 'KernGDWD', broken)
-    with pytest.raises(ImportError, match='requested numerical computation options.*pinned') as caught:
+    with pytest.raises(ImportError, match='requested numerical computation options.*supported DWD wheel') as caught:
         model(affine_computation=policy)._make_estimator({'gamma': .25})
     assert caught.value.__cause__ is original
     assert len(calls) == 1

@@ -1,23 +1,36 @@
 """One-versus-one classification with the dissertation's maximum-wins rule."""
 
+from contextlib import contextmanager, nullcontext
 from itertools import combinations
 from mmap import mmap
 from numbers import Integral
+from os import getpid
+from threading import get_ident
 
 import numpy as np
 from joblib import Parallel, delayed
 from joblib.parallel import get_active_backend
+from sklearn import config_context, get_config
 from sklearn.base import BaseEstimator, clone
-from dwd._validation import (
-    ExactLabelClassifierMixin, _comparison_labels, _discrete_training_labels, _validate_prepared_X_y,
-    exact_sparse_uint64_target,
-)
 from sklearn.utils import get_tags
 from sklearn.utils.validation import check_is_fitted, validate_data
 
+from dwd.labels import ExactLabelClassifierMixin, comparison_labels
+from dwd import prediction as dwd_prediction
+
 from .estimator import IneligibleSelectionError, IneligibleSubsetError, _positive_integer
 from ._failure_context import copy_failure_context
-from ._validation import _class_mask, _label_value, _reject_complex
+from ._pair_prediction import _original_methods, _originals, prediction_batches
+from ._validation import _class_mask, _label_value, _reject_complex, _validate_training_data
+
+
+# A serialized job receives a distinct object, even if process and thread IDs
+# happen to match the caller's on another host.
+_INTERPRETER = object()
+
+
+def _fit_caller():
+    return _INTERPRETER, getpid(), get_ident()
 
 
 def _pair_context(pair):
@@ -49,7 +62,15 @@ def _needs_snapshot(array, backing):
 
 def _pair_worker_inputs(X, y, n_jobs):
     """Preserve the parent's feature rows and labels across joblib dispatch."""
-    if n_jobs == 1 or (X.base is None and y.base is None):
+    if X.base is None and y.base is None:
+        return X, y, False
+    # Only process transport needs to inspect an array's backing objects.
+    backend, _ = get_active_backend()
+    if getattr(backend, "supports_sharedmem", False):
+        return X, y, False
+    if n_jobs is None:
+        n_jobs = Parallel().n_jobs
+    if backend.effective_n_jobs(n_jobs) == 1:
         return X, y, False
     X_base = _backing_memmap(X)
     y_base = _backing_memmap(y)
@@ -62,13 +83,6 @@ def _pair_worker_inputs(X, y, n_jobs):
         transpose = X.flags.f_contiguous != file_is_fortran
     if not (copy_X or copy_y or transpose):
         return X, y, False
-    backend, _ = get_active_backend()
-    if getattr(backend, "supports_sharedmem", False):
-        return X, y, False
-    if n_jobs is None:
-        n_jobs = Parallel().n_jobs
-    if backend.effective_n_jobs(n_jobs) == 1:
-        return X, y, False
     # Snapshot parent-private data and reversed views once before the pair loop.
     if copy_y:
         y = np.array(y, copy=True, order="K")
@@ -77,15 +91,27 @@ def _pair_worker_inputs(X, y, n_jobs):
     return X.T if transpose else X, y, transpose
 
 
-def _fit_pair(estimator, X, y, indices, pair, transpose=False):
+@contextmanager
+def _fit_worker_context(sklearn_config, numpy_errors):
+    with config_context(**sklearn_config), np.errstate(call=None, **numpy_errors):
+        yield
+
+
+def _fit_pair(estimator, X, y, indices, pair, transpose=False, *, worker_config=None):
     """Materialize only the pair being fitted in the current worker."""
     try:
-        if transpose:
-            X = X.T
-        model = clone(estimator)
-        pair_y = np.where(_class_mask(y[indices], pair[0]), 1, -1)
-        model.fit(X[indices], pair_y)
-        return model
+        # Joblib can execute a task on the caller. Preserve its normal serial
+        # side effects and leave process-wide warning filters alone in threads.
+        scope = nullcontext()
+        if worker_config is not None and worker_config[0] != _fit_caller():
+            scope = _fit_worker_context(*worker_config[1:])
+        with scope:
+            if transpose:
+                X = X.T
+            model = clone(estimator)
+            pair_y = np.where(_class_mask(y[indices], pair[0]), 1, -1)
+            model.fit(X[indices], pair_y)
+            return model
     except IneligibleSubsetError as exc:
         wrapped = IneligibleSubsetError(f"{_pair_context(pair)}: {exc}")
         try:
@@ -103,6 +129,24 @@ def _fit_pair(estimator, X, y, indices, pair, transpose=False):
     except Exception as exc:
         exc.add_note(f"While fitting {_pair_context(pair)}.")
         raise
+
+
+def _fit_pairs(estimator, X, y, indices, pairs, n_jobs):
+    numpy_errors = np.geterr()
+    # A callback or log object can carry caller-local state, even when a
+    # custom learner first activates it during fit. Keep printed events in order.
+    if np.geterrcall() is not None or "print" in numpy_errors.values():
+        return [_fit_pair(estimator, X, y, rows, pair) for rows, pair in zip(indices, pairs)]
+
+    parallel = Parallel(n_jobs=n_jobs, pre_dispatch="n_jobs", batch_size=1)
+    # Parallel resolves inherited counts. An external backend can also
+    # dispatch work for a one-job request, so check identity in the task.
+    X, y, transpose = _pair_worker_inputs(X, y, parallel.n_jobs)
+    worker_config = _fit_caller(), get_config(), numpy_errors
+    return parallel(
+        delayed(_fit_pair)(estimator, X, y, rows, pair, transpose, worker_config=worker_config)
+        for rows, pair in zip(indices, pairs)
+    )
 
 
 class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
@@ -129,11 +173,20 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
         -1 uses all available workers. Keep this at 1 when parallelizing outer
         cross-validation to avoid multiplying concurrent kernel fits. Pair
         matrices are created within their worker, with at most one queued
-        pair per worker. Prediction runs sequentially over pairs in batches.
+        pair per worker. Workers inherit the caller's NumPy error modes.
+        An installed NumPy error handler or a NumPy print mode keeps pair
+        fitting on the caller's thread.
     prediction_batch_size : positive int, default=1024
         Maximum number of query rows passed to a binary classifier at once.
-        Voting requires only this many rows by K classes during ``predict``;
-        it never constructs an n_samples by n_pairs prediction matrix.
+        Each active prediction worker stores this many rows by K classes at
+        most. The wrapper never constructs an n_samples by n_pairs matrix.
+    prediction_jobs : positive int, default=1
+        Maximum pair-prediction threads per call. The default votes in pair
+        order on the caller's thread. Larger values can distribute whole
+        fitted dense Gaussian DWD pairs across threads when the caller has
+        configured its native libraries for one thread each. Eligibility is
+        checked at prediction time. Custom, legacy and nested calls use the
+        serial path. Each child receives the same query batches in either mode.
 
     Attributes
     ----------
@@ -176,10 +229,14 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
     estimator unfitted; no fallback classifier is substituted.
     """
 
-    def __init__(self, estimator, n_jobs=1, prediction_batch_size=1024):
+    # Older fitted instances predate this option and use the historical default.
+    prediction_jobs = 1
+
+    def __init__(self, estimator, n_jobs=1, prediction_batch_size=1024, *, prediction_jobs=1):
         self.estimator = estimator
         self.n_jobs = n_jobs
         self.prediction_batch_size = prediction_batch_size
+        self.prediction_jobs = prediction_jobs
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -201,6 +258,7 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
                      or not isinstance(self.n_jobs, Integral) or self.n_jobs == 0)):
             raise ValueError("n_jobs must be a nonzero integer or None.")
         _positive_integer(self.prediction_batch_size, "prediction_batch_size")
+        _positive_integer(self.prediction_jobs, "prediction_jobs")
         if not all(callable(getattr(self.estimator, name, None))
                    for name in ("fit", "predict")):
             raise TypeError("estimator must provide callable fit and predict methods.")
@@ -216,13 +274,9 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
         self._clear_fit()
         try:
             self._validate_options()
-            _reject_complex(X, "Features")
-            y = exact_sparse_uint64_target(y)
-            _reject_complex(y, "Labels")
-            X, y = _validate_prepared_X_y(X, y, estimator=self, accept_sparse=False, dtype=np.float64)
-            y = _discrete_training_labels(y)
+            X, y = _validate_training_data(self, X, y)
             label_dtype = y.dtype
-            y = _comparison_labels(y)
+            y = comparison_labels(y)
             classes = np.unique(y)
             if label_dtype.kind == "T":
                 classes = classes.astype(label_dtype)
@@ -235,13 +289,7 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
             indices = tuple(np.flatnonzero(_class_mask(y, first) | _class_mask(y, second))
                             for first, second in pairs)
             if pair_dispatch is None:
-                parallel = Parallel(n_jobs=self.n_jobs, pre_dispatch="n_jobs", batch_size=1)
-                # Parallel resolves inherited counts and converts them to integers.
-                worker_X, worker_y, transpose = _pair_worker_inputs(X, y, parallel.n_jobs)
-                models = parallel(
-                    delayed(_fit_pair)(self.estimator, worker_X, worker_y, rows, pair, transpose)
-                    for rows, pair in zip(indices, pairs)
-                )
+                models = _fit_pairs(self.estimator, X, y, indices, pairs, self.n_jobs)
             else:
                 models = pair_dispatch(self.estimator, X, y, indices, pairs)
             self.classes_ = classes
@@ -257,23 +305,40 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
     def _prediction_data(self, X):
         check_is_fitted(self)
         _positive_integer(self.prediction_batch_size, "prediction_batch_size")
+        _positive_integer(self.prediction_jobs, "prediction_jobs")
         _reject_complex(X, "Features")
         return validate_data(self, X, reset=False, accept_sparse=False, dtype=np.float64)
 
     def _batch_votes(self, X):
+        return self._group_votes(X, None)
+
+    def _group_votes(self, X, group):
         votes = np.zeros((len(X), len(self.classes_)), dtype=np.int64)
         rows = np.arange(len(X))
-        for model, pair, (first, second) in zip(
-                self.estimators_, self.pairs_, self.class_pair_indices_):
+        models, pairs, indices = self.estimators_, self.pairs_, self.class_pair_indices_
+        if group is not None:
+            models, pairs, indices = models[group], pairs[group], indices[group]
+        for model, pair, (first, second) in zip(models, pairs, indices):
             try:
                 predictions = np.asarray(model.predict(X))
-                _reject_complex(predictions, "Binary predicted labels")
+                signed = predictions.dtype.kind == "i"
+                if not signed:
+                    _reject_complex(predictions, "Binary predicted labels")
                 if predictions.shape != (len(X),):
                     raise ValueError("A binary estimator must predict one label per row.")
-                if not np.isin(predictions, (-1, 1)).all():
-                    raise ValueError("A binary estimator must predict labels -1 or +1.")
-                winners = np.where(predictions == 1, first, second)
-                votes[rows, winners] += 1
+                if signed:
+                    positive = predictions == 1
+                    negative = predictions == -1
+                    if (positive | negative).all():
+                        votes[:, first] += positive
+                        votes[:, second] += negative
+                        continue
+                else:
+                    if np.isin(predictions, (-1, 1)).all():
+                        winners = np.where(predictions == 1, first, second)
+                        votes[rows, winners] += 1
+                        continue
+                raise ValueError("A binary estimator must predict labels -1 or +1.")
             except Exception as exc:
                 exc.add_note(f"While predicting {_pair_context(pair)}.")
                 raise
@@ -287,17 +352,28 @@ class OvOClassifier(ExactLabelClassifierMixin, BaseEstimator):
         """
         X = self._prediction_data(X)
         result = np.empty((len(X), len(self.classes_)), dtype=np.int64)
-        for start in range(0, len(X), self.prediction_batch_size):
-            stop = min(start + self.prediction_batch_size, len(X))
-            result[start:stop] = self._batch_votes(X[start:stop])
+        self._fill_predictions(X, result, counts=True)
         return result
 
     def predict(self, X):
         """Predict by maximum wins; exact vote ties choose the smallest class."""
         X = self._prediction_data(X)
         result = np.empty(len(X), dtype=self.classes_.dtype)
-        for start in range(0, len(X), self.prediction_batch_size):
-            stop = min(start + self.prediction_batch_size, len(X))
-            votes = self._batch_votes(X[start:stop])
-            result[start:stop] = self.classes_[np.argmax(votes, axis=1)]
+        self._fill_predictions(X, result, counts=False)
         return result
+
+    def _fill_predictions(self, X, result, *, counts):
+        stock = (self.prediction_jobs != 1 and type(self) is OvOClassifier
+                 and _original_methods(self, _OVO_VOTING))
+        with dwd_prediction.single_worker_prediction(), prediction_batches(self, stock) as batch_votes:
+            starts = range(0, len(X), self.prediction_batch_size)
+            for start in starts:
+                stop = min(start + starts.step, len(X))
+                votes = (self._batch_votes if batch_votes is None else batch_votes)(X[start:stop])
+                result[start:stop] = votes if counts else self.classes_[np.argmax(votes, axis=1)]
+
+
+_OVO_VOTING = _originals(OvOClassifier, (
+    "predict", "vote_counts", "_batch_votes", "_group_votes", "_fill_predictions",
+    "_prediction_data",
+))

@@ -10,8 +10,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import sys
 import tempfile
 import time
+import warnings
 
 import joblib
 import numpy as np
@@ -134,6 +136,16 @@ def _runtime_provenance(factory):
     if any(mode in ("call", "log") for _, mode in error_state):
         raise _CacheIdentityError(
             "active NumPy call/log error handler is not persistently cacheable")
+    # A cache hit would skip warnings that a fresh base fit promotes to errors.
+    # Context-aware Python keeps a catch_warnings filter list in the caller's context.
+    filters = warnings.filters
+    if getattr(sys.flags, "context_aware_warnings", False):
+        current_filters = getattr(warnings, "_get_filters", None)
+        if current_filters is None:
+            raise _CacheIdentityError("cannot identify the calling context's warning filters")
+        filters = current_filters()
+    if warnings.defaultaction == "error" or any(rule[0] == "error" for rule in filters):
+        raise _CacheIdentityError("Python warning policy can promote warnings to errors")
     _initialize_numerical_runtime()
     try:
         observed_pools = threadpool_info()
@@ -151,7 +163,8 @@ def _runtime_provenance(factory):
                 python=platform.python_version(), platform=platform.platform(),
                 python_implementation=platform.python_implementation(),
                 machine=platform.machine(), numpy=np.__version__, scipy=scipy.__version__,
-                sklearn=sklearn.__version__, joblib=joblib.__version__,
+                sklearn=sklearn.__version__, sklearn_config=sklearn.get_config(),
+                joblib=joblib.__version__,
                 dwd=dwd.__version__, numpy_error_state=error_state, pools=pools)
 
 

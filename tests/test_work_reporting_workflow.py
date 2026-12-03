@@ -7,16 +7,19 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import numpy as np
 from runtime_test_support import synthetic_runtime
 from sklearn.base import clone
 from sklearn.datasets import make_classification
+from sklearn.kernel_approximation import RBFSampler
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import ParameterGrid, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
+from joblib import hash as parameter_hash
 
 from ensemble_dwd import (EnsembleKernelDWD, EnsembleKernelSVM,
                           IneligibleSelectionError, OvOClassifier)
@@ -253,6 +256,14 @@ class AdaptiveWorkReportingTests(WorkReportingFixture):
         folder = new_run_directory(self.root / 'confirmation')
         result = self.execute(folder, confirmation=True, reuse=True, seeds=(7, 13))
         summary = result['work_summary']
+        eligibility = result['eligibility_summary']
+        self.assertEqual(eligibility, json.loads((folder / 'eligibility-summary.json').read_text()))
+        self.assertEqual(eligibility['sampling']['cv']['seeds'], [7, 13])
+        self.assertEqual(eligibility['sampling']['final_refit'], {'policy': 'explicit_refit_seed', 'seed': 97})
+        for scope in ('original_search', 'numerical_confirmation'):
+            self.assertEqual(eligibility[scope]['coverage'], 'complete')
+            self.assertEqual(eligibility[scope]['candidates']['fully_eligible'], 2)
+            self.assertEqual(eligibility[scope]['evaluations']['eligible'], 8)
         self.assertEqual(self.public_summary(folder), summary)
         self.assertEqual(summary['scope'], 'current_invocation')
         self.assertEqual(summary['state'], 'completed')
@@ -287,6 +298,7 @@ class AdaptiveWorkReportingTests(WorkReportingFixture):
         saved_history = first['completion_work_summary']
         self.assertGreater(saved_history['cv_totals']['current_worker_seconds']['fit'], 0.)
         (folder / 'work-summary.json').unlink()
+        (folder / 'eligibility-summary.json').unlink()
         with patch.object(cv_checkpoint, '_fit_fold', side_effect=AssertionError('completed replay CV')), \
                 patch.object(adaptive_search, 'clone', side_effect=AssertionError('completed replay refit')), \
                 patch.object(adaptive_search, 'accuracy_score', side_effect=AssertionError('completed replay score')):
@@ -308,6 +320,58 @@ class AdaptiveWorkReportingTests(WorkReportingFixture):
         self.assertEqual(replay['completion_work_summary'], saved_history)
         self.assertEqual(replay['completed'], first['completed'])
         self.assertEqual(replay['stages'], first['stages'])
+        self.assertEqual(replay['eligibility_summary'], first['eligibility_summary'])
+        self.assertEqual(replay['eligibility_summary'], json.loads((folder / 'eligibility-summary.json').read_text()))
+        sampling = replay['eligibility_summary']['sampling']
+        self.assertEqual(sampling['cv'], {'policy': 'estimator_seed', 'seeds': [7]})
+        self.assertEqual(sampling['final_refit'], {'policy': 'estimator_seed', 'seed': 7})
+        self.assertEqual(sampling['folds'], [{'train': cv_checkpoint.array_fingerprint(t),
+            'validation': cv_checkpoint.array_fingerprint(v)} for t, v in self.folds])
+
+    def test_single_draw_grid_records_selected_random_state_at_its_current_position(self):
+        folder = new_run_directory(self.root / 'random-state')
+        rng = np.random.RandomState(7)
+        rng.uniform(size=3)
+        expected = {'type': 'numpy.random.RandomState', 'state_hash': parameter_hash(rng.get_state())}
+        result = self.execute(folder, grid={'ensemble__lambd': [.05], 'ensemble__gamma': [.5],
+                                           'ensemble__random_state': [rng]})
+        protocol = result['eligibility_summary']['sampling']
+        self.assertEqual(protocol['cv']['policy'], 'candidate_parameter')
+        self.assertEqual(protocol['cv']['configured_seeds'], [expected])
+        self.assertEqual(protocol['final_refit'], {'policy': 'selected_candidate_seed', 'seed': expected})
+        self.assertEqual(parameter_hash(rng.get_state()), expected['state_hash'])
+
+    def test_other_seed_parameter_leaves_terminal_sampling_seed_fixed(self):
+        pipeline = Pipeline([('features', RBFSampler(random_state=29)), self.pipeline().steps[-1]])
+        checkpoint = SimpleNamespace(estimator=pipeline, identity={'data': {}, 'folds': []})
+        report = adaptive_search._sampling_protocol(
+            checkpoint, {'features__gamma': [.5]}, 'features__random_state', (3, 5), 29, False)
+        self.assertEqual(report['seed_parameter'], 'ensemble__random_state')
+        self.assertEqual(report['cv']['seeds'], [7])
+        self.assertEqual(report['final_refit']['seed'], 7)
+        other = report['other_seed_parameter']
+        self.assertEqual((other['parameter'], other['cv_seeds'], other['refit_seed']),
+                         ('features__random_state', [3, 5], 29))
+        run = new_run_directory(self.root / 'other-seeds')
+        result = self.search(run, pipeline, {'ensemble__random_state': [7, 17]}, seeds=(3, 5),
+                             seed_parameter='features__random_state')
+        self.assertEqual(result.checkpoint_summary_['candidate_sampling_seeds'], [7, 17])
+        pipeline.set_params(ensemble__random_state=None)
+        self.assertEqual(adaptive_search.ensemble_sampling_seed(pipeline), {'type': 'fresh_private_draw_per_fit'})
+        self.assertIsNone(adaptive_search.ensemble_sampling_seed(StandardScaler()))
+
+    def test_interrupted_resume_before_first_proposal_has_incomplete_coverage(self):
+        folder = new_run_directory(self.root / 'before-proposal')
+        first = self.execute(folder, hold=True)
+        self.assertEqual(first['eligibility_summary']['original_search']['candidates']['evaluated'], 2)
+        with patch.object(adaptive_search, 'check_selection_state', side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.execute(folder, resume=True, hold=True)
+        summary = json.loads((folder / 'eligibility-summary.json').read_text())
+        original = summary['original_search']
+        self.assertEqual(original['coverage'], 'completed_stages_only')
+        self.assertEqual(original['completed_stages'], [])
+        self.assertIsNone(original['incomplete_stage'])
 
     def test_interrupted_original_stage_reports_incomplete_coverage_then_resume_counts_receipts(self):
         folder = new_run_directory(self.root / 'coarse-interrupt')
@@ -334,10 +398,15 @@ class AdaptiveWorkReportingTests(WorkReportingFixture):
         # A completed worker receipt exists, but the interrupted search did not
         # return an exact coordinator summary; zero is only a completed-stage subtotal.
         self.assertEqual(len(self.receipts(folder)), 1)
+        eligibility = json.loads((folder / 'eligibility-summary.json').read_text())
+        self.assertEqual(eligibility['original_search']['coverage'], 'completed_stages_only')
+        self.assertIsNone(eligibility['original_search']['incomplete_stage']['committed_evaluations'])
         with patch.object(cv_checkpoint, '_fit_fold', wraps=original) as fits:
             resumed = self.execute(folder, resume=True)
         self.assertEqual(fits.call_count, 3)
         current = resumed['work_summary']
+        self.assertEqual(resumed['eligibility_summary']['original_search']['candidates']['evaluated'], 2)
+        self.assertEqual(resumed['eligibility_summary']['original_search']['evaluations']['committed'], 4)
         self.assertEqual(current['coverage'], 'complete')
         self.assert_counts(current['cv_totals'], executed=3, replayed=1)
         self.assertGreater(current['cv_totals']['historical_receipt_seconds']['replayed_fit'], 0.)
@@ -365,6 +434,11 @@ class AdaptiveWorkReportingTests(WorkReportingFixture):
         self.assert_counts(interrupted['cv_totals'], executed=4)
         self.assertIsNone(interrupted['numerical_confirmation']['work_summary'])
         self.assertEqual(len(self.receipts(folder / 'numerical-confirmation')), 1)
+        eligibility = json.loads((folder / 'eligibility-summary.json').read_text())
+        self.assertEqual(eligibility['original_search']['coverage'], 'complete')
+        child = eligibility['numerical_confirmation']
+        self.assertEqual(child['coverage'], 'completed_stages_only')
+        self.assertIsNone(child['incomplete_stage']['committed_evaluations'])
         with patch.object(cv_checkpoint, '_fit_fold', wraps=original) as fits:
             resumed = self.execute(folder, resume=True, confirmation=True)
         self.assertEqual(fits.call_count, 3)

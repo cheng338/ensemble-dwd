@@ -121,6 +121,14 @@ class CacheEstimatorTests(unittest.TestCase):
         with patch('ensemble_dwd.estimator.KernGDWD', CacheProbeDWD):
             return model.fit(self.X if X is None else X, self.y if y is None else y)
 
+    def test_final_prediction_budget_reuses_the_same_base_cache(self):
+        first = self.fit_spy(self.model())
+        second = self.fit_spy(self.model(prediction_jobs=2))
+        self.assertTrue(second.cache_hit_)
+        self.assertEqual(first.cache_key_, second.cache_key_)
+        assert_array_equal(first.selected_indices_, second.selected_indices_)
+        assert_array_equal(first.consensus_scores_, second.consensus_scores_)
+
     def test_retention_change_reuses_bases_but_always_fits_a_new_final_model(self):
         first = self.fit_spy(self.model())
         self.assertFalse(first.cache_hit_)

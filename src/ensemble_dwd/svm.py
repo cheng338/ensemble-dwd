@@ -7,17 +7,15 @@ import warnings
 
 import numpy as np
 from sklearn.base import BaseEstimator
-from dwd._validation import (
-    ExactLabelClassifierMixin, _comparison_labels, _discrete_training_labels, _validate_prepared_X_y,
-    exact_sparse_uint64_target,
-)
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.svm import SVC
 from sklearn.utils.validation import check_is_fitted, validate_data
 
+from dwd.labels import ExactLabelClassifierMixin, comparison_labels
+
 from ._cache import _CacheIdentityError, _cached_base_stage, _runtime_provenance, _RuntimeVerifier
 from ._failure_context import attach_failure_context, failure_context_scope, uses_implementation
-from ._validation import _reject_complex, _same_classes
+from ._validation import _reject_complex, _same_classes, _validate_training_data
 from .estimator import (
     IneligibleSelectionError,
     _finite_real,
@@ -393,13 +391,9 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
         try:
             self._validate_options()
             context["stage"] = "input_validation"
-            _reject_complex(X, "Features")
-            y = exact_sparse_uint64_target(y)
-            _reject_complex(y, "Labels")
-            X, y = _validate_prepared_X_y(X, y, estimator=self, accept_sparse=False, dtype=np.float64)
-            y = _discrete_training_labels(y)
+            X, y = _validate_training_data(self, X, y)
             label_dtype = y.dtype
-            y = _comparison_labels(y)
+            y = comparison_labels(y)
             classes, encoded = np.unique(y, return_inverse=True)
             if label_dtype.kind == "T":
                 classes = classes.astype(label_dtype)
@@ -487,12 +481,12 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
             self.prediction_batch_size, "prediction_batch_size")
         result = np.empty(len(X), dtype=self.classes_.dtype)
         # Object comparison preserves the trailing NULs in string class IDs.
-        classes = _comparison_labels(self.classes_)
+        classes = comparison_labels(self.classes_)
         for start in range(0, len(X), size):
             stop = min(start + size, len(X))
             values = np.asarray(self.final_estimator_.predict(X[start:stop]))
             _reject_complex(values, "SVC predicted labels")
-            if values.shape != (stop - start,) or not np.isin(_comparison_labels(values), classes).all():
+            if values.shape != (stop - start,) or not np.isin(comparison_labels(values), classes).all():
                 raise ValueError("SVC must return one valid class label per observation.")
             result[start:stop] = values
         return result

@@ -12,6 +12,32 @@ It also verifies DWD's native or portable route contract. Tests run from a
 detached bundle containing fixtures, examples and metadata but neither package's
 importable source root.
 
+## Testing a development checkout
+
+From the Ensemble checkout root, with DWD 2.0.3.dev3 in `../dwd`, use a
+fresh development or CI environment. These commands work in POSIX shell,
+PowerShell and Command Prompt. The default DWD source build requires a C
+compiler and linker. For the portable build, use the [checkout recipe](../README.md#install-this-checkout)
+with `".[test]"` in place of `.` for the Ensemble install target.
+
+```shell
+python -m pip install ../dwd ".[test]"
+python -m pytest tests -o "python_files=test*.py" -ra
+```
+
+The test extra includes pandas for the binary and multiclass DataFrame
+feature-name checks. A missing or broken pandas import fails those tests rather
+than skipping them. Pandas remains optional for ordinary package use. The pandas
+minimum for the test extra is 2.2.0 on Python 3.11 and 3.12, 2.2.3 on
+Python 3.13, 2.3.3 on Python 3.14, and 3.0.6 on Python 3.15 and later.
+
+Complete-suite validation targets Python 3.11 and 3.12. Python 3.13 and later
+Python 3.x releases are also supported. Earlier numerical checks covered
+Python 3.13. On standard CPython 3.14 and 3.15, the portable wheels for
+Ensemble DWD 0.4.1 and DWD 2.0.2 passed focused pandas tests on Windows and
+Linux. Binary and multiclass fits preserved unsigned class labels, predictions
+and scores. The Python 3.16 check covered the pandas dependency marker only.
+
 ## Development CI
 
 The four jobs use Ubuntu and Windows with Python 3.11 and 3.12. Before enabling
@@ -19,15 +45,16 @@ CI for a new development pair, push the matching DWD revision and set the
 repository Actions variable `DWD_DEVELOPMENT_REF` to its full 40-hex commit
 SHA. Each job checks the requested SHA against the DWD checkout and the event
 SHA against the Ensemble checkout. Its summary records both commits and the
-SHA-256 of each verified wheel. The [release lock](../requirements-dwd.txt) records the hashes of the
-DWD 2.0.2 wheels distributed for Ensemble DWD 0.4.1.
+SHA-256 of each verified wheel. For released Ensemble 0.4.1, use the DWD 2.0.2 wheel hashes from
+the [matching release archive](dwd-compatibility.md#staged-release-installation).
 
 Three jobs check that CVXPY is absent from the isolated test environment.
 Ubuntu 3.12 installs the paired DWD wheel with its `socp` extra and pins Clarabel
 0.11.0 for its FAER backend. This job builds the Ensemble sdist, compares its
 tests and fixtures with tracked checkout bytes, then builds the wheel and the
 detached test bundle from the verified extraction. It checks the README body,
-metadata separator and exact unconditional DWD requirement in both distributions.
+metadata separator and unconditional DWD compatibility range in both distributions.
+The selected DWD wheel's version must satisfy that range.
 
 Each job checks dependency consistency and runs the complete detached suite
 once. On Ubuntu 3.12, the modules that use optional conic solvers run in a
@@ -41,8 +68,10 @@ reducer ran in both the Ensemble base and final learners.
 
 ## Prepare the paired artifacts
 
-- Use the source and tests that produced the selected wheels. This checkout pairs
-  Ensemble DWD `0.4.1` with DWD `2.0.2`.
+- Use the source and tests that produced the selected wheels. This checkout
+  requires DWD 2.0.3.dev3 or a compatible later version below 2.1.
+  See the [DWD compatibility guide](dwd-compatibility.md) for qualification
+  of additional builds.
   For the earlier Ensemble DWD 0.4.0 and DWD 2.0.1 wheels, use the
   [0.4.0 test procedure](https://github.com/cheng338/ensemble-dwd/blob/v0.4.0/docs/installed-tests.md)
   and the corresponding release sources.
@@ -82,8 +111,9 @@ Build the development wheels from matching source revisions in the activated
 environment. For each DWD build mode (native or portable), use a separate
 clean checkout or fresh source-archive extraction and an empty wheel output
 directory. This keeps compiled files from an earlier build out of the wheel.
-The commands disable pip's wheel cache. See the
-[DWD build instructions](https://github.com/cheng338/dwd/blob/v2.0.2/docs/compiled_residual.md#building-and-installing).
+The commands disable pip's wheel cache. For the wheel build and inspection
+steps, see **Building and installing** in `docs/compiled_residual.md` in the
+matching DWD source tree.
 
 Set `DWD_BUILD_ACCEL=1` for a native build or `DWD_BUILD_ACCEL=0` for a portable build in the shell where you run these commands.
 
@@ -94,7 +124,7 @@ python -m pip wheel --no-cache-dir --no-deps --wheel-dir "/absolute/path/ensembl
 
 ```shell
 python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" install --wheel-dir "/absolute/path/dwd-wheels"
-python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" install --wheel-dir "/absolute/path/ensemble-wheels" --extras test
+python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" install --wheel-dir "/absolute/path/ensemble-wheels" --extras test --dwd-wheel-dir "/absolute/path/dwd-wheels"
 python -m pip check
 python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" bundle --source "/absolute/path/ensemble-source" --destination "/absolute/path/ensemble-installed-tests"
 cd "/absolute/path/ensemble-installed-tests"

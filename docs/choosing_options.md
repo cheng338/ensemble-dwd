@@ -1,6 +1,6 @@
 # Choosing Ensemble options
 
-These choices apply to Ensemble DWD 0.4.1 with DWD 2.0.2. For new DWD fits,
+These choices apply to Ensemble DWD 0.4.2.dev3 with its paired DWD dependency. For new DWD fits,
 `affine_computation='joint'` is the default. Replace explicit affine `'auto'`
 in constructors and search grids with `'joint'`. The separate residual-order
 default is still `'auto'`. See the [upgrade guide](method.md#public-solver-api-upgrade).
@@ -72,7 +72,7 @@ result from another route as its measurement.
 See [direct RBF](method.md#optional-direct-rbf-computation),
 [joint affine scoring](method.md#joint-affine-scoring),
 [extended recovery](method.md#optional-extended-exact-recovery) and the
-[inverse-action note](../README.md#results-and-boundaries).
+[factor and inverse actions](method.md#factor-and-inverse-actions).
 Direct RBF and joint affine scoring address different rounding stages; one
 does not replace the other. Earlier timing examples in the detailed method
 notes retain their explicitly historical scope, rather than predicting current
@@ -92,6 +92,8 @@ outweigh the base work.
 |---|---|---|
 | `base_jobs > 1` on DWD | A standalone binary ensemble has enough independent base work to amortize scheduling, and the caller owns the numerical runtime and has memory for concurrent learners. | At most `M` base workers, one native numerical thread each, then a separate final fit. Leave at 1 under already-parallel CV unless the combined budget is explicit. Custom/unsupported cases can remain sequential; inspect `base_execution_` together with `cache_hit_`. On a hit, execution metadata describes the cached producer; see [parallel base diagnostics](parallel-base-fitting.md#caching-diagnostics-and-interruption). |
 | `OvOClassifier.n_jobs > 1` | Pair fitting is the selected parallel level in a standalone multiclass fit. | Leave at 1 when outer CV supplies concurrency. Pair data/models and any inner base workers multiply resource use. Prediction remains separate from pair-fit scheduling. |
+| `EnsembleKernelDWD.prediction_jobs=2` | A standalone final-model prediction has multiple eligible Gaussian kernel batches and each worker can use one native thread. | Two batches can occupy memory at once. Measure the full `predict` or `decision_function` call, including worker startup. DWD uses serial scoring when the query or runtime is ineligible. |
+| `OvOClassifier.prediction_jobs > 1` | A standalone prediction on fitted dense Gaussian DWD pairs can share each query batch across pair workers. | Each worker needs a single native thread. Worker startup and per-worker allocations can outweigh the gain on small calls. Measure `predict` or `vote_counts` with a representative query size. See [multiclass resources](multiclass.md#resource-use-and-diagnostics). |
 | Example `--jobs N` | Enough independent CV work exists to use multiple processes within the fit-specific memory budget. | Examples use one native thread per outer worker. Do not multiply it by unrestricted pair/base workers; higher concurrency is not a speed guarantee. |
 | Example `--final-native-threads 1` | Timed final fitting and held-out prediction always use one estimator worker and one native thread. | The argument is optional and accepts only 1. Use `--jobs` to set CV concurrency. |
 
@@ -101,6 +103,12 @@ same numerical runtime during the controlled native-thread phases. See
 [multiclass resources](multiclass.md#resource-use-and-diagnostics) and
 [phase-specific native threads](method.md#native-threads-by-phase), including
 runtime-identity and resume constraints.
+
+The binary ensemble uses one prediction worker by default. To try two on a
+fitted binary estimator, call `model.predict(X, prediction_jobs=2)`. To apply
+that request to subsequent calls, use `model.set_params(prediction_jobs=2)`.
+The final DWD child receives its worker limit for each call. Base fitting,
+consensus scoring and the base-cache key are independent of this setting.
 
 `EnsembleKernelDWD.prediction_batch_size` defaults to 1024. `None` permits a
 whole-query call to the dependency; a positive value limits query rows per
@@ -115,7 +123,7 @@ not make dense training kernels smaller or impose a whole-process memory cap.
 
 Both DWD and SVM ensemble prediction-batch changes take effect on subsequent
 predictions without refitting. DWD passes a supported per-call override without
-mutating the child; older/custom children may keep a tighter internal limit.
+mutating the child. Custom children may keep a tighter internal limit.
 SVM defaults to `None` and does not form a full query-by-support Gram matrix for
 its supported named kernels. Prefer C-contiguous float64 inputs to avoid a
 layout copy when possible. SVM batching can bound that per-call copy but adds

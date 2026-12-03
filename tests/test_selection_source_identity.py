@@ -72,8 +72,10 @@ def tiny_runtime(tmp_path, monkeypatch, fresh_runtime):
     monkeypatch.setattr(checkpoint.importlib, 'import_module', import_module)
     monkeypatch.setattr(checkpoint.importlib.metadata, 'distribution',
                         lambda unused: distribution)
+    observation = (None, False, ())
+    monkeypatch.setattr(cache_identity, '_residual_observation', lambda: observation)
     monkeypatch.setattr(cache_identity, '_package_identity',
-                        lambda: {'test_native': 'fixed'})
+                        lambda **kw: ({'test_native': 'fixed'}, observation))
     monkeypatch.setattr(checkpoint, 'ThreadpoolController', lambda: controller)
     monkeypatch.setattr(checkpoint.np, 'dot', lambda *args, **kwargs: None)
     return root

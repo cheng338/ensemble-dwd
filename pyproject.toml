@@ -15,7 +15,7 @@ dependencies = [
     "scikit-learn>=1.6.1",
     "joblib>=1.6.0",
     "threadpoolctl>=3.7.0",
-    "dwd==2.0.2",
+    "dwd>=2.0.3.dev3,<2.1",
 ]
 classifiers = [
     "Private :: Do Not Upload",

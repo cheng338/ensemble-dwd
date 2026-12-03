@@ -29,7 +29,9 @@ def sources():
 
 def extracted(config, namespace):
     """Run the actual method code with explicit, isolated control globals."""
-    namespace.update(ExitStack=ExitStack, sys=sys, os=os)
+    namespace.update(ExitStack=ExitStack, sys=sys, os=os,
+                     _fold_joblib_policy=config['module']._fold_joblib_policy,
+                     _capture_worker_config=config['module']._capture_worker_config)
     for class_name, methods in (
             ('_EntryImportPreparation', ('__init__', 'start', 'probe', 'close')),
             ('CheckpointedCV', ('__enter__', '__exit__'))):
@@ -86,7 +88,7 @@ def harness(sources, tmp_path):
         events.append(('import_body',))
         return 'wrong' if faults.get('import_result') else None
 
-    def authority(estimator):
+    def authority(estimator, *, worker_config):
         events.append(('authority_body', estimator))
         return {'runtime': 'same'}
 
@@ -372,7 +374,7 @@ class SerializationMarker:
         _record(Path(self.directory)/'deserialized.json', dict(pid=os.getpid(), monotonic=time.monotonic()))
 
 
-def _real_authority_task(estimator):
+def _real_authority_task(estimator, *, worker_config):
     from threadpoolctl import threadpool_info
     folder = Path(estimator.directory)
     assert (folder/'parent-qualified').is_file()

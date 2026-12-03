@@ -16,7 +16,7 @@ from sklearn.base import is_classifier
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-from dwd._validation import ExactLabelClassifierMixin
+from dwd.labels import ExactLabelClassifierMixin
 from dwd.kern_md import KernMD
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
 
@@ -77,6 +77,28 @@ def string_sentinel_holdout(sentinel):
 
 
 class EvaluationReportingTests(unittest.TestCase):
+    def test_fitted_ensemble_scores_boxed_integer_holdout_from_one_prediction(self):
+        X = np.array([[-3.], [3.], [-2.], [2.]])
+        train = np.array([0, 1, 0, 1])
+        models = (EnsembleKernelDWD(M=1, theta=1., sv_selection_ratio=1., kernel='linear',
+                                    random_state=3, max_iter=6, stopping='fixed'),
+                  EnsembleKernelSVM(M=1, theta=1., sv_selection_ratio=1., kernel='linear',
+                                    random_state=3))
+        for estimator in models:
+            candidate = CandidateEvaluator(estimator).fit(X, train)
+            predicted = candidate.estimator_.predict(X)
+            np.testing.assert_array_equal(predicted, train)
+            for labels, correct in (([0, 1, 0, 1], 4), ([0, 0, 0, 1], 3)):
+                truth = np.array(labels, dtype=object)
+                with self.subTest(estimator=type(estimator).__name__, correct=correct):
+                    self.assertEqual(candidate.estimator_.score(X, truth), correct / 4)
+                    self.assertEqual(classification_report(truth, predicted)['accuracy'], correct / 4)
+                    self.assertEqual(label_accuracy_score(actual=truth, predicted=predicted), correct / 4)
+                    with patch.object(candidate.estimator_, 'predict', wraps=candidate.estimator_.predict) as predict:
+                        self.assertEqual(eligible_accuracy(candidate, X, truth), correct / 4)
+                        predict.assert_called_once_with(X)
+                    self.assertEqual(candidate.accuracy_counts_, {'correct': correct, 'n_validation': 4})
+
     def test_complete_string_values_determine_accuracy_counts_and_ranks(self):
         first, second = 'id\0A', 'id\0B'
         carriers = [list, lambda rows: np.array(rows, dtype=object)]
@@ -221,7 +243,8 @@ class EvaluationReportingTests(unittest.TestCase):
         self.assertNotEqual(data_fingerprint(X[:2], a), data_fingerprint(X[:2], b))
 
     def test_mixed_sparse_label_fingerprints_keep_scalar_values_at_native_precision(self):
-        from dwd._validation import _SparseTextObservations
+        # Exercise the sparse-domain branch even on pandas versions that reject
+        # creating a mixed sparse target. Real carriers are exercised separately.
 
         X = [[-1.], [1.]]
         high = np.finfo(np.longdouble).max
@@ -232,10 +255,11 @@ class EvaluationReportingTests(unittest.TestCase):
                  (b'\\ud800', '\ud800')]
         for left, right in pairs:
             with self.subTest(kind=type(left)):
-                a = np.array([b'fixed', left], dtype=object).view(_SparseTextObservations)
-                b = np.array([b'fixed', right], dtype=object).view(_SparseTextObservations)
-                self.assertEqual(data_fingerprint(X, a), data_fingerprint(X, a.copy()))
-                self.assertNotEqual(data_fingerprint(X, a), data_fingerprint(X, b))
+                a = np.array([b'fixed', left], dtype=object)
+                b = np.array([b'fixed', right], dtype=object)
+                with patch('search_support.has_sparse_text_domain', return_value=True):
+                    self.assertEqual(data_fingerprint(X, a), data_fingerprint(X, a.copy()))
+                    self.assertNotEqual(data_fingerprint(X, a), data_fingerprint(X, b))
 
     def test_boxed_byte_subclass_fits_with_display_hooks_or_custom_comparisons(self):
         class Display(np.bytes_):

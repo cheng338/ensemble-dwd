@@ -215,6 +215,12 @@ class ConfirmationWorkflowTests(unittest.TestCase):
         records = self.receipts(result['run_dir'] / 'numerical-confirmation')
         self.assertEqual(sum(row['state'] == 'ineligible' for row in records.values()), 2)
         self.assertIsNone(result['completed'])
+        eligibility = result['eligibility_summary']
+        self.assertEqual(eligibility['original_search']['candidates']['excluded'], 0)
+        self.assertEqual(eligibility['numerical_confirmation']['candidates']['excluded'], 1)
+        self.assertEqual(eligibility['numerical_confirmation']['evaluations']['ineligible'], 2)
+        self.assertIsNone(eligibility['selected_candidate_index'])
+        self.assertIsNotNone(eligibility['best_candidate_index'])
 
     def test_one_eligible_candidate_cannot_claim_comparative_confirmation(self):
         grid = {**self.grid, 'ensemble__sv_selection_ratio': [.51]}

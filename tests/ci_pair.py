@@ -11,6 +11,9 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 
+DWD_REQUIREMENT = 'dwd>=2.0.3.dev3,<2.1'
+
+
 def extract(source, sdist_dir, destination, dwd_source):
     # Use the same extraction preflight as the paired DWD CI. Only Ensemble's
     # expected resources differ. Git supplies their names independently of Flit.
@@ -62,10 +65,14 @@ def check_metadata(raw, readme, dwd_version, label):
             or len(metadata.get_all('Version', [])) != 1):
         raise RuntimeError(f'{label}: malformed Ensemble distribution headers')
     requirements = [Requirement(value) for value in metadata.get_all('Requires-Dist', [])]
-    pins = [r for r in requirements if r.name.lower() == 'dwd']
-    if (len(pins) != 1 or str(pins[0].specifier) != f'=={dwd_version}'
-            or pins[0].marker or pins[0].extras or pins[0].url):
-        raise RuntimeError(f'{label}: expected exactly one unconditional dwd=={dwd_version}')
+    dwd = [r for r in requirements if r.name.lower() == 'dwd']
+    expected = Requirement(DWD_REQUIREMENT)
+    if len(dwd) != 1 or dwd[0] != expected:
+        raise RuntimeError(f'{label}: expected exactly one unconditional {DWD_REQUIREMENT}')
+    # CI selects a specific wheel by source commit. An explicit development
+    # build is eligible if its version lies inside the same interval.
+    if not expected.specifier.contains(dwd_version, prereleases=True):
+        raise RuntimeError(f'{label}: paired DWD {dwd_version} is outside {DWD_REQUIREMENT}')
     return metadata['Version']
 
 
@@ -79,7 +86,8 @@ def verify_pair_metadata(source, wheel_dir, dwd_wheel_dir):
     rebuilt = check_metadata(wheel_metadata(wheel_dir), readme, dwd['Version'], 'wheel METADATA')
     if rebuilt != version:
         raise RuntimeError('Ensemble sdist and rebuilt wheel versions differ.')
-    return {'ensemble_version': version, 'dwd_requirement': f'dwd=={dwd["Version"]}'}
+    return {'ensemble_version': version, 'dwd_requirement': DWD_REQUIREMENT,
+            'paired_dwd_version': dwd['Version']}
 
 
 REQUIRED_CASES = {

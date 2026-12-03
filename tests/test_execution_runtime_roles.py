@@ -65,6 +65,8 @@ def test_only_parent_extra_is_admitted_without_rewriting_full_identity():
 @pytest.mark.parametrize('field,value', [
     ('python', 'different-python'), ('packages', {'different': 'source'}),
     ('package_native', {'different': 'accelerator'}),
+    ('sklearn_config', {'transform_output': 'pandas'}),
+    ('numpy_error_modes', dict(np.geterr(), under='raise')),
     ('common_files_sha256', 'd' * 64), ('common_file_count', 2),
 ])
 def test_common_runtime_changes_are_not_coordinator_extras(field, value):
@@ -159,7 +161,8 @@ def test_probe_failure_publishes_no_identity_or_session(tmp_path, monkeypatch):
                 events.append('import')
                 return (function(*args, **kwargs) for unused in range(1))
             assert function is cp._execution_runtime_probe
-            assert len(args) == 1 and args[0] is session.estimator and kwargs == {}
+            assert len(args) == 1 and args[0] is session.estimator
+            assert kwargs == {'worker_config': cp._capture_worker_config()}
             events.append('authority')
             return (fail() for unused in range(1))
     monkeypatch.setattr(cp, 'Parallel', FailingAuthorityPool)

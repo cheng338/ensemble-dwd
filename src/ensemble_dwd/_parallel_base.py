@@ -7,15 +7,53 @@ The caller must own native-thread configuration during the fit: being on the
 main Python thread does not exclude unrelated numerical threads in the process.
 """
 from concurrent.futures import ThreadPoolExecutor, CancelledError, wait
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Barrier, BrokenBarrierError, Lock, local, current_thread, main_thread
 import numpy as np
+from joblib import effective_n_jobs, parallel_config
+from joblib.parallel import (BACKENDS, LokyBackend, MultiprocessingBackend, SequentialBackend,
+                             ThreadingBackend, get_active_backend)
+from sklearn import config_context, get_config
 from threadpoolctl import threadpool_info, threadpool_limits
+from dwd.reporting import serial_reporting
+
 from ._failure_context import attach_failure_context, uses_implementation
-from ._validation import _same_classes
+from ._validation import _plain_kernel_options, _same_classes
 from .profiling import _active_profile, _stage, fit_profile, _record_parallel_profiles
 
 _LOCAL = local()
+_JOB_COUNTS = {cls: cls.effective_n_jobs for cls in
+               (SequentialBackend, ThreadingBackend, LokyBackend, MultiprocessingBackend)}
+
+def kernel_jobs(kernel_kws, *, private_base=False):
+    """Resolve the job count used by sklearn's named pairwise kernel dispatcher."""
+    if not _plain_kernel_options(kernel_kws):
+        return None
+    backend, inherited = get_active_backend()
+    kind = type(backend)
+    if (kind not in _JOB_COUNTS or kind.effective_n_jobs is not _JOB_COUNTS[kind]
+            or 'effective_n_jobs' in vars(backend)):
+        return None
+    requested = kernel_kws.get('n_jobs')
+    if requested is None:
+        # A private base worker defaults to one kernel job. An ambient outer
+        # width must not start that many jobs in every base.
+        requested = 1 if private_base else inherited
+    if requested is not None:
+        if (isinstance(requested, np.integer) and type(requested) is requested.dtype.type
+                and requested.dtype.kind in 'iu'):
+            requested = int(requested)
+        if type(requested) is not int or requested == 0:
+            return None
+    try:
+        jobs = int(effective_n_jobs(requested))
+    except (ValueError, TypeError, ArithmeticError):
+        # Let the actual kernel validate unsupported settings on its own path.
+        return None
+    if jobs > 1 and BACKENDS.get('threading') is not ThreadingBackend:
+        return None
+    return jobs
+
 
 def eligibility(model, kernel_kws, implementation):
     if model.base_jobs == 1:
@@ -26,10 +64,14 @@ def eligibility(model, kernel_kws, implementation):
         return False, 'custom learner factory'
     if callable(model.kernel):
         return False, 'callable kernel'
+    if not _plain_kernel_options(kernel_kws):
+        return False, 'custom kernel keyword mapping'
     from .estimator import _contains_callable
 
     if _contains_callable(kernel_kws):
         return False, 'callable kernel keyword'
+    if kernel_jobs(kernel_kws, private_base=True) is None:
+        return False, 'custom kernel joblib dispatch'
     return True, 'qualified native-one workers'
 
 def _runtime():
@@ -42,6 +84,9 @@ def parallel_base_stage(model, X, y, classes, subsets, kernel_kws):
     from .estimator import _binary_scores, _base_diagnostics, _overflow_safe_consensus
 
     workers = min(model.base_jobs, len(subsets))
+    jobs = kernel_jobs(kernel_kws, private_base=True)
+    kernel_backend = SequentialBackend if jobs == 1 else ThreadingBackend
+    config = get_config()
     error_policy = np.geterr()
     error_handler = np.geterrcall()
     collect = _active_profile() is not None
@@ -50,6 +95,13 @@ def parallel_base_stage(model, X, y, classes, subsets, kernel_kws):
     barrier = Barrier(workers)
     startup_cancelled = False
     worker_rows = [None] * len(subsets)
+
+    @contextmanager
+    def kernel_scope():
+        with parallel_config(backend=kernel_backend(nesting_level=1), n_jobs=jobs):
+            if kernel_jobs(kernel_kws) != jobs:
+                raise RuntimeError('Kernel job count changed during parallel base work.')
+            yield
 
     def initialize():
         with lock:
@@ -71,7 +123,9 @@ def parallel_base_stage(model, X, y, classes, subsets, kernel_kws):
         worker_rows[position - 1] = row
         try:
             with (
+                config_context(**config),
                 np.errstate(call=error_handler, **error_policy),
+                kernel_scope(),
                 profile if collect else nullcontext(),
             ):
                 runtime = _runtime()
@@ -80,7 +134,7 @@ def parallel_base_stage(model, X, y, classes, subsets, kernel_kws):
                         'Parallel base worker requires native thread count one.'
                     )
                 row['stage'] = 'base_fit'
-                with _stage('base_fit'):
+                with _stage('base_fit'), serial_reporting():
                     learner = model._make_estimator(kernel_kws).fit(
                         X[indices], y[indices]
                     )
@@ -185,10 +239,11 @@ def parallel_base_stage(model, X, y, classes, subsets, kernel_kws):
     with _stage('base_consensus'), np.errstate(over='ignore', invalid='ignore'):
         for row in rows:
             score_sum += row['scores']
-        consensus = (
-            score_sum / model.M if np.isfinite(score_sum).all()
-            else _overflow_safe_consensus(models, X, model.prediction_batch_size)
-        )
+        if np.isfinite(score_sum).all():
+            consensus = score_sum / model.M
+        else:
+            with kernel_scope():
+                consensus = _overflow_safe_consensus(models, X, model.prediction_batch_size)
     with _stage('selection_sort'):
         order = np.argsort(np.abs(consensus), kind='stable')
     with _stage('base_summary'):

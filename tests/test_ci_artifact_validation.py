@@ -84,6 +84,19 @@ class InstalledArtifactTests(unittest.TestCase):
                          [sys.executable, '-m', 'pip', 'install', str(self.wheel) + '[test-base]'])
         self.assertTrue(run.call_args.kwargs['check'])
 
+    def test_installer_preserves_explicit_dwd_artifact_in_the_same_resolution(self):
+        paired = self.root / 'paired'
+        paired.mkdir()
+        dwd = paired / 'dwd-2.0.3.dev3-py3-none-any.whl'
+        dwd.touch()
+        with patch.object(sys, 'argv', ['ci_artifacts.py', 'install', '--wheel-dir',
+                                      str(self.root), '--extras', 'test',
+                                      '--dwd-wheel-dir', str(paired)]), \
+                patch.object(checks.subprocess, 'run') as run:
+            checks.main()
+        run.assert_called_once_with([sys.executable, '-m', 'pip', 'install',
+                                     str(self.wheel) + '[test]', str(dwd)], check=True)
+
 
 class SourceFreeBundleTests(unittest.TestCase):
     def test_bundle_keeps_tests_metadata_and_examples_without_package_sources(self):

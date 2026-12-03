@@ -243,4 +243,4 @@ This release requires DWD 1.3.9. Its dependency lock records the
 SHA-256 hashes of the validated native and portable wheels through relocatable
 artifact references. Install the locked dependency from the DWD 1.3.9 GitHub
 release assets or downloaded local wheels before installing this package.
-See the README installation instructions.
+See the installation instructions in the `README.md` from the 0.3.4 source archive.

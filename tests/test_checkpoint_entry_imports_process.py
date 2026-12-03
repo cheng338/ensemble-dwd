@@ -1,4 +1,4 @@
-"""Real loky entry must not multiply estimator-bearing probe hooks.
+"""Real loky checkpoint configuration and estimator-bearing entry hooks.
 
 These adversarial first-call-only hooks detect repeated serialization or worker
 inspection without fitting models. Neither joblib nor runtime fingerprints are
@@ -11,7 +11,12 @@ import uuid
 
 import numpy as np
 import pytest
+from sklearn import config_context, get_config
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_info
 
 from test_execution_runtime_roles import cp
@@ -56,6 +61,50 @@ class ProcessHookClassifier(ClassifierMixin, BaseEstimator):
 
 def native_limits():
     return sorted((row['filepath'], row['user_api'], row['num_threads']) for row in threadpool_info())
+
+
+@pytest.mark.parametrize('jobs,group_folds', [(1, False), (2, False), (2, True)])
+def test_named_column_pipeline_inherits_checkpoint_configuration(tmp_path, jobs, group_folds):
+    pytest.importorskip('pandas')
+    model = Pipeline([
+        ('scale', StandardScaler()),
+        ('select', ColumnTransformer([('first', 'passthrough', ['x0'])])),
+        ('classify', DummyClassifier(random_state=31)),
+    ])
+    X = np.arange(16, dtype=float).reshape(8, 2)
+    y = np.repeat([0, 1], 4)
+    even, odd = np.arange(0, 8, 2), np.arange(1, 8, 2)
+    grid = {'classify__strategy': ['prior', 'most_frequent']}
+
+    def session(*, resume=False):
+        return cp.CheckpointedCV(tmp_path, model, X, y, [(even, odd), (odd, even)],
+                                jobs=jobs, reuse_equivalent_folds=group_folds,
+                                resume=resume, error_policy='raise')
+
+    with config_context(transform_output='pandas', working_memory=37), np.errstate(under='raise'):
+        with session() as store:
+            assert cp._runtime_fields(store.execution_runtime)['sklearn_config'] == cp._stable(get_config())
+            assert cp._runtime_fields(store.execution_runtime)['numpy_error_modes'] == cp._stable(np.geterr())
+            result = store.search(grid)
+            np.testing.assert_array_equal(result.cv_results_['mean_test_score'], [.5, .5])
+            assert result.checkpoint_summary_['new_folds'] == 4
+            for path in (store.folder / 'folds').glob('*.json'):
+                worker_pid = json.loads(path.read_text(encoding='utf-8'))['payload']['pid']
+                assert (worker_pid == os.getpid()) == (jobs == 1)
+        if jobs == 2 and not group_folds:
+            with np.errstate(under='ignore'), pytest.raises(cp.CheckpointError, match='numpy_error_modes'):
+                with session(resume=True):
+                    pytest.fail('Changed NumPy error modes reused the checkpoint')
+            with np.errstate(call=lambda error, flags: None), pytest.raises(cp.CheckpointError, match='NumPy error handler'):
+                with session(resume=True):
+                    pytest.fail('A caller-installed handler reused the checkpoint')
+            with config_context(working_memory=38), pytest.raises(cp.CheckpointError, match='sklearn_config'):
+                with session(resume=True):
+                    pytest.fail('Changed configuration reused the checkpoint')
+            with session(resume=True) as resumed:
+                with config_context(working_memory=38), pytest.raises(cp.CheckpointError, match='sklearn_config'):
+                    resumed.search(grid)
+                assert resumed.search(grid).checkpoint_summary_['reused_folds'] == 4
 
 
 @pytest.mark.parametrize('hook', ['serialize', 'get_params'])

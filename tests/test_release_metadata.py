@@ -4,6 +4,8 @@ import re
 import tomllib
 import unittest
 
+from packaging.requirements import Requirement
+
 import dwd
 import ensemble_dwd
 
@@ -31,32 +33,42 @@ class ReleaseMetadataTests(unittest.TestCase):
         metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         dependencies = [value for value in metadata["project"]["dependencies"]
                         if value.startswith("dwd")]
-        self.assertEqual(dependencies, [f"dwd=={dwd.__version__}"])
+        self.assertEqual(dependencies, ["dwd>=2.0.3.dev3,<2.1"])
+        self.assertTrue(Requirement(dependencies[0]).specifier.contains(
+            dwd.__version__, prereleases=True))
         citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
         self.assertIn(f"version: {ensemble_dwd.__version__}", citation.splitlines())
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn(f"Ensemble DWD `{ensemble_dwd.__version__}` requires DWD `{dwd.__version__}`", readme)
+        self.assertIn(f"`{dependencies[0]}`", readme)
 
-    def test_readme_released_wheel_example(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        example_wheels = re.findall(r"dist/(ensemble_dwd-[^\s]+\.whl)", readme)
-        self.assertEqual(example_wheels,
-                         [f"ensemble_dwd-{ensemble_dwd.__version__}-py3-none-any.whl"])
+    def test_installation_guide_released_wheel_example(self):
+        guide = (ROOT / "docs" / "dwd-compatibility.md").read_text(encoding="utf-8")
+        example_wheels = re.findall(r"dist/(ensemble_dwd-[^\s]+\.whl)", guide)
+        self.assertEqual(example_wheels, ["ensemble_dwd-0.4.1-py3-none-any.whl"])
 
     def test_published_dwd_version_and_both_wheel_hashes_are_locked(self):
         metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         lock = (ROOT / "requirements-dwd.txt").read_text(encoding="utf-8")
         lines = [line.strip() for line in lock.splitlines()
                  if line.strip() and not line.startswith("#")]
-        self.assertEqual(lines[0].removesuffix("\\").strip(), f"dwd=={dwd.__version__}")
+        self.assertEqual(lines[0].removesuffix("\\").strip(), "dwd==2.0.2")
         hashes = re.findall(r"--hash=sha256:([a-f0-9]{64})", lock)
         self.assertEqual(len(hashes), 2)
         self.assertEqual(len(set(hashes)), 2)
         self.assertIn("requirements-dwd.txt", metadata["tool"]["flit"]["sdist"]["include"])
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("--no-index --find-links wheels --no-deps --force-reinstall --require-hashes", readme)
-        self.assertIn("-r requirements-dwd.txt", readme)
-        self.assertIn(f"releases/expanded_assets/v{dwd.__version__}", readme)
+        guide = (ROOT / "docs" / "dwd-compatibility.md").read_text(encoding="utf-8")
+        self.assertIn("](docs/dwd-compatibility.md#staged-release-installation)", readme)
+        release_archive = "releases/download/v0.4.1/ensemble_dwd-0.4.1.tar.gz"
+        github_assets = "https://github.com/cheng338/dwd/releases/expanded_assets/v2.0.2"
+        for instructions, wheel_source in ((readme, github_assets), (guide, "wheels")):
+            self.assertIn(release_archive, instructions)
+            self.assertIn(
+                f"python -m pip install --no-index --find-links {wheel_source} "
+                "--no-deps --force-reinstall --require-hashes -r requirements-dwd.txt"
+                "\npython -m pip install .",
+                instructions,
+            )
 
 
 if __name__ == "__main__":

@@ -76,12 +76,11 @@ fit base classifiers, select rows, and fit a final classifier of the same family
 | cache_size | 1024 MiB | Temporary per-active-SVC kernel-cache capacity |
 
 SVC minimizes `0.5 * ||f||_H**2 + C * sum(hinge_loss)`, with a separate,
-unregularized intercept. The same numerical C is passed to every base and
-final fit. There is no automatic rescaling
-by sample size. Equivalently, the mean-loss form has squared-norm coefficient
-`1 / (2 * C * n_fit)`. Thus C is not interchangeable with DWD's `lambd`, and
-sharing C across different-sized subsets is different from sharing a
-mean-loss norm coefficient. [SVC mathematical formulation](https://scikit-learn.org/stable/modules/svm.html#svc).
+unregularized intercept. Ensemble SVM passes the same native `C` to each
+base learner and the final SVC. On `s` training rows the equivalent
+mean-hinge-loss objective has squared-norm coefficient `1 / (2 * C * s)`.
+Ensemble DWD uses the same `lambd` as the squared-norm coefficient of its
+mean-loss objective at both stages. [SVC formulation](https://scikit-learn.org/stable/modules/svm.html#svc) · [DWD objective](method.md#shared-parameters-and-regularization).
 
 Both ensemble classes evaluate `gamma="scale"` as
 `1.0 / (n_features * variance)`, with `variance = X.var()` on float64
@@ -107,6 +106,92 @@ and parameter grids continue to use RBF.
 Kernel, degree, and coef0 are part of base-cache and CV-checkpoint identities.
 Changing them requires new fits. Previously saved RBF models remain readable;
 missing polynomial settings receive their ignored RBF defaults on loading.
+
+## Reporting comparisons with Ensemble SVM
+
+Report the row count `b` of **one** SVM base learner and the row count
+`f` of the final SVC. On a fitted binary ensemble these are
+`len(model.subset_indices_[0])` and `len(model.selected_indices_)`.
+With shared native `C`, the base learner's
+mean-loss squared-norm coefficient is `f / b` times the final learner's
+coefficient. For fixed row counts, tuning `C` changes both coefficients
+and preserves their ratio. Ensemble DWD's coefficient ratio is one.
+These ratios describe the objectives. Predictive accuracy compares the
+complete selection and refitting procedures under the stated tuning policy.
+
+| October 2026 study | Rows per SVM base | Rows in final SVC | Base coefficient / final coefficient |
+|---|---:|---:|---:|
+| MNIST 2 vs 3 | 241 | 725 | 3.008 |
+| MNIST 4 vs 9 | 235 | 707 | 3.009 |
+| MNIST 3 vs 8 | 239 | 718 | 3.004 |
+| Ten-digit MNIST, per one-versus-one pair | 112–130 | 337–390 | 3.000–3.018 |
+| TCGA breast miRNA, 60% retention | 122 | 366 | 3.000 |
+
+These are counts from the final training fits for the comparisons in
+Tables 5.3, 5.9 and 5.13. For multiclass fits, compute each ratio from
+the two counts for the same binary pair. For cross-validation, use the
+sizes inside the training fold. For example, the TCGA base and final
+counts were 97 and 292 inside a fold, giving a ratio of 3.010.
+[Dissertation, chapter 5, pp. 58, 60, 65 and 70](https://doi.org/10.25394/PGS.34548831.v1)
+
+When reporting a size-adjusted sensitivity analysis, identify which
+penalty was held fixed and which parameters were retuned. For example,
+holding the final SVC's `C` fixed and multiplying base `C` by the final-to-base
+row-count ratio gives equal coefficients within that fit. Such a study
+must recompute the base scores, repeat row selection and refit the final SVC.
+Holding one mean-loss coefficient `a` across folds and refits requires
+`C_s = 1 / (2 * a * s)` at each fitted size `s`.
+
+### Sampling seeds and exclusions in the reported studies
+
+For Ensemble DWD and Ensemble SVM, each fraction gives exclusions over the
+number recorded. Count each setting once within its method, task or patient
+split, and stage. An evaluation is one setting on one fold with one ensemble
+seed. Final training fits are separate.
+
+| Study and CV stage | DWD settings | DWD evaluations | SVM settings | SVM evaluations |
+|---|---:|---:|---:|---:|
+| September binary MNIST, full grid | 366/2,430 | 1,429/12,150 | 1,352/2,700 | 6,642/13,500 |
+| October binary MNIST, base search at all retention ratios | 87/2,955 | 89/14,459 | 232/4,465 | 235/21,409 |
+| Same base search, 30% retention only | 4/591 | 4/2,939 | 40/893 | 41/4,307 |
+| October binary MNIST, initial confirmation at 30% | 0/137 | 0/2,055 | 0/20 | 0/300 |
+| October binary MNIST, final adaptive table at 30% | 0/93 | 0/1,395 | 0/110 | 0/1,665 |
+| October ten-digit MNIST, base search | 0/79 | 0/395 | 1/73 | 1/365 |
+| October ten-digit MNIST, final comparable candidates | 0/180 | 0/2,700 | 0/131 | 0/1,965 |
+| October TCGA, 60% retention across ten splits | 0/416 | 0/2,080 | 141/416 | 643/2,080 |
+
+**September MNIST.** Seed 42 fixed the training draw, five common folds and
+ensemble sampling. Version 0.3.0 allowed overlapping base subsets. Every
+September exclusion came from a one-class final selection. Six preliminary
+screening failures preceded the grid. Each method had one final fit per pair.
+[Three-pair MNIST validation](mnist-validation-0.3.0.md)
+
+**October MNIST.** Both studies used seed 42 for the development rows, folds
+and base search. Confirmation used ensemble seeds 42, 1729 and 2026 on the
+same five folds. The binary base search stopped some settings after a failure.
+The final adaptive SVM table at 30% includes 15 fold-seed records outside
+complete setting summaries. Stages reused evidence, so their totals overlap.
+The 30% binary refresh ran final fits only, using saved CV including 15 scores
+for its separately selected 2-vs-3 DWD setting. Each method had ten final
+results per binary pair and ten in the ten-digit study. Seeds 20261001–20261010
+(binary) and 20261007–20261016 (ten-digit) varied both the training rows and
+ensemble draws. The spread reflects both sources on shared official test images.
+
+The locked ten-digit configurations also show the effect of changing only the
+ensemble seed. Each column uses the same five folds and the same 6,000
+development images. All 15 fold-and-seed evaluations per method were eligible.
+
+| Ten-digit validation accuracy | Seed 42 | Seed 1729 | Seed 2026 | Three-seed mean |
+|---|---:|---:|---:|---:|
+| Ensemble DWD | 93.2833% | 93.1833% | 93.2833% | 93.2500% |
+| Ensemble SVM | 89.1167% | 88.8333% | 88.7000% | 88.8833% |
+
+**TCGA.** Split seeds 20261012–20261021 varied the patient partitions.
+The five-fold splitter and ensemble both used 20261012 within every split.
+All 643 ineligible SVM fold evaluations arose at final row selection. Settings
+carried across rounds count once within each split. All ten final fits per
+method succeeded. The reported dispersion measures variation across splits at
+a fixed ensemble seed.
 
 ## External tuning and matched budgets
 

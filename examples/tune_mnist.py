@@ -132,13 +132,15 @@ def seed_search_options(parser, args):
         if args.refit_seed is not None:
             parser.error('--refit-seed requires --cv-seeds.')
         return {}
-    return {'cv_seeds': seeds, 'refit_seed': 42 if args.refit_seed is None else args.refit_seed}
+    return {'cv_seeds': seeds, 'refit_seed': args.refit_seed}
 
 
 def report_seed_options(options):
     if options:
+        refit = options['refit_seed']
+        description = '42 (original estimator seed)' if refit is None else str(refit)
         print(f"Sampling seeds: {list(options['cv_seeds'])}; average seeds within each fold, then folds. "
-              f"Separate final-refit seed: {options['refit_seed']}.")
+              f"Separate final-refit seed: {description}.")
         print('Candidate budgets count parameter sets; CV fits also multiply by the number of seeds. '
               'Every requested fold and seed must be valid; seeds are never selected by validation accuracy.')
 

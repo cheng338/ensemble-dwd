@@ -186,4 +186,6 @@ def assert_same_fit(left, right, X):
     np.testing.assert_array_equal(left.predict(X), right.predict(X))
     np.testing.assert_allclose(left.consensus_scores_, right.consensus_scores_, rtol=2e-8, atol=2e-10)
     np.testing.assert_allclose(left.decision_function(X), right.decision_function(X), rtol=2e-8, atol=2e-10)
-    assert all(base.kernel_computation_ == "guarded_sklearn_rel_v2" for base in right.estimators_)
+    expected = left.estimators_[0].kernel_computation_
+    assert expected in ("guarded_sklearn_rel_v2", "owned_guarded_sklearn_v1")
+    assert all(base.kernel_computation_ == expected for base in (*left.estimators_, *right.estimators_))

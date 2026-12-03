@@ -6,6 +6,8 @@ import subprocess
 import sys
 from unittest.mock import patch
 import numpy as np
+from joblib import effective_n_jobs, parallel_config
+from sklearn import config_context, get_config, set_config
 from sklearn.base import clone
 from threadpoolctl import threadpool_limits,threadpool_info
 from dwd.gen_kern_dwd import KernGDWD
@@ -14,6 +16,43 @@ from ensemble_dwd import profiling
 from profiling_test_support import synthetic_fit_profile
 from ensemble_dwd._failure_context import failure_context
 import ensemble_dwd._parallel_base as parallel
+import ensemble_dwd.estimator as estimator_module
+
+
+def test_overflow_recovery_uses_private_base_width_and_restores_caller_for_final_fit():
+    X = np.tile([[-.1], [.1]], (6, 1))
+    y = np.tile([0, 1], 6)
+    perm = np.random.RandomState(0).permutation(len(X))
+    X[perm[:4], 0] = [-.1, .1, -.1, .1]
+    y[perm[:4]] = [0, 1, 0, 1]
+    options = dict(M=2, theta=.17, sv_selection_ratio=.8, random_state=0, max_iter=10,
+                   kernel='linear', stopping='fixed', base_jobs=2, store_base_estimators=True)
+    caller = threading.get_ident()
+    recovery_widths, final_widths = [], []
+    original_recovery, original_fit = estimator_module._overflow_safe_consensus, KernGDWD.fit
+
+    def recover(*args):
+        recovery_widths.append((threading.get_ident(), effective_n_jobs(None)))
+        return original_recovery(*args)
+
+    def fit(child, *args, **kwargs):
+        if threading.get_ident() == caller:
+            final_widths.append(effective_n_jobs(None))
+        return original_fit(child, *args, **kwargs)
+
+    with threadpool_limits(1), parallel_config(backend='threading', n_jobs=2):
+        first = EnsembleKernelDWD(**options).fit(X, y).estimators_[0]
+        scores = first.decision_function([[-.1], [.1]])
+        slope = abs(float(scores[1] - scores[0])) / .2
+        assert slope > 1.
+        X[perm[-1], 0] = (.7 * np.finfo(float).max) / slope
+        with patch.object(estimator_module, '_overflow_safe_consensus', recover), patch.object(KernGDWD, 'fit', fit):
+            fitted = EnsembleKernelDWD(**options).fit(X, y)
+        assert effective_n_jobs(None) == 2
+    assert recovery_widths == [(caller, 1)]
+    assert final_widths == [2]
+    assert np.isfinite(fitted.consensus_scores_).all()
+    assert abs(fitted.consensus_scores_[perm[-1]]) > .5 * np.finfo(float).max
 
 def data(n=160,p=12):
     rng=np.random.RandomState(20261019);y=np.tile([0,1],n//2)
@@ -71,6 +110,33 @@ class ParallelBaseIntegrationTests(unittest.TestCase):
     def test_storage_false_and_jobs_greater_than_M(self):
         m=model(base_jobs=12,store_base_estimators=False).fit(self.X,self.y)
         self.assertIsNone(m.estimators_);self.assertEqual(m.base_execution_['effective_jobs'],5)
+
+    def test_base_workers_scope_configuration_through_fitting_and_scoring(self):
+        original_fit = KernGDWD.fit
+        original_scores = estimator_module._binary_scores
+        caller = threading.get_ident()
+        seen = []
+
+        def fit(learner, *args, **kwargs):
+            memory = get_config()['working_memory']
+            result = original_fit(learner, *args, **kwargs)
+            learner.observed_memory_ = memory
+            if threading.get_ident() != caller:
+                set_config(working_memory=learner.observed_memory_ + 1)
+            return result
+
+        def score(learner, *args, **kwargs):
+            if threading.get_ident() != caller:
+                seen.append((learner.observed_memory_, get_config()['working_memory']))
+                set_config(working_memory=83)
+            return original_scores(learner, *args, **kwargs)
+
+        with (config_context(working_memory=37), patch.object(KernGDWD, 'fit', fit),
+              patch.object(estimator_module, '_binary_scores', score)):
+            fitted = model(M=4, base_jobs=2, stopping='fixed', max_iter=5).fit(self.X, self.y)
+            self.assertEqual(seen, [(37, 38)] * 4)
+            self.assertEqual(fitted.final_estimator_.observed_memory_, 37)
+            self.assertEqual(get_config()['working_memory'], 37)
     def test_custom_factory_preserved_sequentially(self):
         calls=[]
         class Custom(EnsembleKernelDWD):

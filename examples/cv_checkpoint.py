@@ -22,6 +22,7 @@ import csv
 import builtins
 import errno
 from fractions import Fraction
+from functools import wraps
 import hashlib
 import importlib
 import importlib.metadata
@@ -41,7 +42,10 @@ import uuid
 import warnings
 
 import numpy as np
-from joblib import Parallel, delayed, parallel_config
+from joblib import Parallel, cpu_count, delayed, parallel_config
+from joblib.parallel import (BACKENDS, LokyBackend, MultiprocessingBackend, SequentialBackend,
+                             ThreadingBackend, get_active_backend)
+from sklearn import config_context, get_config
 from sklearn.base import BaseEstimator, clone
 from sklearn.model_selection import ParameterGrid
 from sklearn.pipeline import Pipeline
@@ -53,11 +57,14 @@ from search_support import (CandidateEvaluator, array_fingerprint, data_fingerpr
                             write_failure_json, write_json_atomic)
 from search_support import (ACCURACY_AGGREGATION, accuracy_fraction, accuracy_evidence,
                             apply_accuracy_evidence, score_ranks, score_value)
+from dwd.label_reporting import training_classes
+from dwd.labels import comparison_labels, prepare_classification_target
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
 from ensemble_dwd._validation import _class_mask, _label_value
-from dwd._validation import _comparison_labels, _discrete_training_labels, exact_sparse_uint64_target
 from work_reporting import summarize_records
-from evaluation_reporting import base_stationarity, candidate_stationarity, dwd_stopping_profile, pipeline_terminal
+from evaluation_reporting import (base_stationarity, candidate_stationarity, dwd_stopping_profile,
+                                  ensemble_parameter_path, ensemble_sampling_seed, pipeline_terminal,
+                                  summarize_eligibility)
 import mnist_preprocessing
 from mnist_preprocessing import UnitPixelScaler
 import tune_mnist
@@ -84,7 +91,7 @@ _RUNTIME_FILE_COUNT = None
 _RUNTIME_COMMON_FILES = None
 _RUNTIME_COMMON_DIGEST = None
 _RUNTIME_COMMON_FILE_COUNT = None
-_RUNTIME_ROLE_POLICY = 'execution-role-v1'
+_RUNTIME_ROLE_POLICY = 'execution-role-v3'
 _SELECTION_STATE = None
 _SELECTION_COMPILE_EVIDENCE = ()
 _EQUIVALENT_POLICY = 'retained-count-v2'
@@ -438,8 +445,8 @@ def _runtime_mismatch_details(expected, observed):
     left, right = fields(expected), fields(observed)
     if left is None or right is None:
         return ' (runtime record structure differs)'
-    names = ('python', 'implementation', 'machine', 'packages', 'package_native',
-             'files_sha256', 'file_count', 'native_pools')
+    names = ('python', 'implementation', 'machine', 'packages', 'package_native', 'sklearn_config',
+             'numpy_error_modes', 'warning_error_policy', 'files_sha256', 'file_count', 'native_pools')
     changed = [name for name in names
                if (name in left) != (name in right) or left.get(name) != right.get(name)]
     if not changed:
@@ -951,18 +958,21 @@ def runtime_fingerprint(*, check_inventory=True, native_threads=1):
     global _RUNTIME_DIGEST, _RUNTIME_NATIVE, _RUNTIME_ACCELERATOR, _RUNTIME_FILE_COUNT
     global _RUNTIME_CONTROLLER, _RUNTIME_MODULE_COUNT
     global _RUNTIME_COMMON_FILES, _RUNTIME_COMMON_DIGEST, _RUNTIME_COMMON_FILE_COUNT
-    from ensemble_dwd._cache_identity import _package_identity
-    from dwd import _compiled_residual, _native_residual
+    from ensemble_dwd._cache_identity import (
+        _CacheIdentityError, _package_identity, _residual_observation, _same_residual_observation,
+    )
     import scipy.linalg  # Load numerical dependencies before observing thread pools.
     deep = check_inventory or _RUNTIME_PACKAGE_FILES is None
     files, packages = ({} if deep else dict(_RUNTIME_PACKAGE_FILES)), {}
     module_guards = {}
-    if _RUNTIME_NATIVE is None:
-        np.dot(np.ones((2, 2)), np.ones((2, 2)))
-        _RUNTIME_NATIVE = _package_identity()
-        _RUNTIME_ACCELERATOR = (_compiled_residual._ACCEL, bool(_native_residual._native_supported()))
-    elif (_compiled_residual._ACCEL is not _RUNTIME_ACCELERATOR[0]
-          or bool(_native_residual._native_supported()) != _RUNTIME_ACCELERATOR[1]):
+    try:
+        if _RUNTIME_NATIVE is None:
+            np.dot(np.ones((2, 2)), np.ones((2, 2)))
+            _RUNTIME_NATIVE, _RUNTIME_ACCELERATOR = _package_identity(include_observation=True)
+        current = _residual_observation()
+    except _CacheIdentityError as error:
+        raise CheckpointError(str(error)) from error
+    if not _same_residual_observation(current, _RUNTIME_ACCELERATOR):
         raise CheckpointError('Loaded accelerator availability or identity changed')
     for name, distribution in _runtime_package_names():
         module = importlib.import_module(name)
@@ -1040,13 +1050,18 @@ def runtime_fingerprint(*, check_inventory=True, native_threads=1):
         raise CheckpointError('Loaded runtime inventory changed in this process; restart before resuming')
     emitted_packages = {name: {**record, 'origin': _runtime_artifact_identity(record['origin'])[0]}
                         for name, record in packages.items()}
-    return {'python': sys.version, 'implementation': platform.python_implementation(),
+    runtime = {'python': sys.version, 'implementation': platform.python_implementation(),
             'machine': platform.machine(), 'packages': emitted_packages, 'package_native': _RUNTIME_NATIVE,
+            'sklearn_config': get_config(), 'numpy_error_modes': _checkpoint_error_modes(),
             'files_sha256': _RUNTIME_DIGEST, 'file_count': _RUNTIME_FILE_COUNT,
             'native_pools': sorted(pools, key=lambda row: row['filepath']),
             'runtime_policy': _RUNTIME_ROLE_POLICY,
             'common_files_sha256': _RUNTIME_COMMON_DIGEST,
             'common_file_count': _RUNTIME_COMMON_FILE_COUNT}
+    warning_policy = _warning_error_policy()
+    if warning_policy is not None:
+        runtime['warning_error_policy'] = warning_policy
+    return runtime
 
 
 def _runtime_fields(value):
@@ -1065,10 +1080,10 @@ def _runtime_fields(value):
 
 def _role_runtime(value):
     fields = _runtime_fields(value)
-    required = {'python', 'implementation', 'machine', 'packages', 'package_native',
-                'files_sha256', 'file_count', 'native_pools', 'runtime_policy',
+    required = {'python', 'implementation', 'machine', 'packages', 'package_native', 'sklearn_config',
+                'numpy_error_modes', 'files_sha256', 'file_count', 'native_pools', 'runtime_policy',
                 'common_files_sha256', 'common_file_count'}
-    if set(fields) != required or fields['runtime_policy'] != _stable(_RUNTIME_ROLE_POLICY):
+    if set(fields) - {'warning_error_policy'} != required or fields['runtime_policy'] != _stable(_RUNTIME_ROLE_POLICY):
         raise CheckpointError('Unsupported execution-role runtime policy')
     for name in ('files_sha256', 'common_files_sha256'):
         encoded = fields[name]
@@ -1115,10 +1130,10 @@ def _role_runtime(value):
 def _require_execution_compatible(execution, coordinator):
     """Admit only P-only pools; actual workers still require exact full W."""
     worker, parent = _role_runtime(execution), _role_runtime(coordinator)
-    common = ('python', 'implementation', 'machine', 'packages', 'package_native',
-              'runtime_policy', 'common_files_sha256', 'common_file_count')
+    common = ('python', 'implementation', 'machine', 'packages', 'package_native', 'sklearn_config',
+              'numpy_error_modes', 'warning_error_policy', 'runtime_policy', 'common_files_sha256', 'common_file_count')
     changed = [name for name in common
-               if _canonical(worker[name]) != _canonical(parent[name])]
+               if _canonical(worker.get(name)) != _canonical(parent.get(name))]
     if changed:
         raise CheckpointError('Execution and coordinator common runtime differs: '
                               + ', '.join(changed[:4]))
@@ -1139,6 +1154,91 @@ def _require_execution_compatible(execution, coordinator):
         raise CheckpointError('Execution and coordinator full artifact identities are inconsistent')
 
 
+def _warning_error_policy():
+    """Identify ordered filters that can turn a warning into a fit failure."""
+    get_filters = getattr(warnings, '_get_filters', None)
+    if get_filters is None and getattr(sys.flags, 'context_aware_warnings', False):
+        raise CheckpointError('Checkpointed CV cannot identify context-local warning filters')
+    filters = tuple(get_filters() if get_filters is not None else warnings.filters)
+    default_error = warnings.defaultaction == 'error'
+    if not default_error:
+        # Rules below the last error rule can only select other reporting actions.
+        end = next((i for i in range(len(filters), 0, -1) if filters[i - 1][0] == 'error'), 0)
+        if not end:
+            return None
+        filters = filters[:end]
+
+    def pattern_key(pattern):
+        if pattern is None or type(pattern) is str:
+            return pattern
+        if type(pattern) is re.Pattern and type(pattern.pattern) is str:
+            return [pattern.pattern, pattern.flags]
+        raise CheckpointError('Checkpointed CV cannot identify a custom warning filter pattern')
+
+    rules = []
+    for action, message, category, module, line in filters:
+        if type(category) is not type or not issubclass(category, Warning):
+            raise CheckpointError('Checkpointed CV cannot identify a custom warning category')
+        qualified = category.__qualname__
+        owner = sys.modules.get(category.__module__)
+        for name in qualified.split('.'):
+            owner = vars(owner).get(name) if hasattr(owner, '__dict__') else None
+        if owner is not category:
+            raise CheckpointError('Checkpointed CV requires importable warning categories')
+        rules.append([action == 'error', pattern_key(message), category.__module__, qualified,
+                      pattern_key(module), line])
+    return {'default_error': default_error, 'rules': rules}
+
+
+def _checkpoint_error_modes():
+    # A custom estimator can inspect or activate even a currently idle handler.
+    if np.geterrcall() is not None:
+        raise CheckpointError('Checkpointed CV cannot replay a caller-installed NumPy error handler')
+    return np.geterr()
+
+
+def _fold_joblib_policy():
+    # Fresh joblib threads can start with NumPy's default error modes. Ordinary
+    # sklearn kernels can use such threads even for a single fold.
+    defaults = dict(divide='warn', over='warn', under='ignore', invalid='warn')
+    if np.geterr() != defaults:
+        return {'backend': 'sequential'}
+    backend, _ = get_active_backend()
+    if (BACKENDS.get('threading') is not ThreadingBackend
+            or type(backend) not in (LokyBackend, MultiprocessingBackend, ThreadingBackend)
+            or backend.nesting_level or backend.effective_n_jobs(2) == 1):
+        return {'backend': 'sequential'}
+    return {'backend': 'threading', 'cpu_count': cpu_count()}
+
+
+def _check_fold_capacity(policy):
+    # Negative explicit requests such as n_jobs=-1 use this worker's CPU
+    # count. Reused processes can have a different affinity or environment.
+    if policy['backend'] == 'threading':
+        # sklearn's parallel pairwise kernels select "threading" by name.
+        if BACKENDS.get('threading') is not ThreadingBackend:
+            raise CheckpointError('Worker joblib threading backend differs from the frozen CV identity')
+        if cpu_count() != policy['cpu_count']:
+            raise CheckpointError('Worker joblib CPU count differs from the frozen CV identity')
+
+
+def _capture_worker_config():
+    return (os.getpid(), threading.get_ident()), get_config(), _checkpoint_error_modes()
+
+
+def _with_worker_config(function):
+    @wraps(function)
+    def run(*args, worker_config=None, **kwargs):
+        # Serial dispatch (including a joblib fallback) runs in the caller's
+        # own configuration. Keep its ordinary estimator side effects visible.
+        if worker_config is None or worker_config[0] == (os.getpid(), threading.get_ident()):
+            return function(*args, **kwargs)
+        with config_context(**worker_config[1]), np.errstate(call=None, **worker_config[2]):
+            return function(*args, **kwargs)
+    return run
+
+
+@_with_worker_config
 def _execution_runtime_probe(estimator):
     # The real task payload has already deserialized/imported its estimator.
     # No fitting, prediction, scoring or random-state draws occur here.
@@ -1158,7 +1258,7 @@ def _probe_execution_runtime(estimator, *, jobs):
         raise CheckpointError('A parallel execution probe requires jobs greater than one')
     with parallel_config(backend='loky', inner_max_num_threads=1), threadpool_limits(limits=1):
         result = Parallel(n_jobs=jobs, pre_dispatch=jobs, batch_size=1)(
-            [delayed(_execution_runtime_probe)(estimator)]
+            [delayed(_execution_runtime_probe)(estimator, worker_config=_capture_worker_config())]
             + [delayed(_execution_import_probe)() for _ in range(jobs - 1)])
     if len(result) != jobs or any(row is not None for row in result[1:]):
         raise CheckpointError('Invalid execution runtime probe result')
@@ -1183,8 +1283,8 @@ def _saved_identity(path, *, schema=SCHEMA):
 
 def _training_labels(y):
     # The caller can reuse these observations for every subset and pair.
-    labels = y if type(y) is np.ndarray else np.asarray(exact_sparse_uint64_target(y))
-    return _comparison_labels(labels)
+    labels = y if type(y) is np.ndarray else np.asarray(prepare_classification_target(y))
+    return comparison_labels(labels)
 
 
 def _row_diagnostics(rows, y=None):
@@ -1718,9 +1818,10 @@ def _restore_alias_sources(folder, identity, token, missing, alias_paths, valida
         return [recovered[task][0] for task in sorted(recovered)]
 
 
+@_with_worker_config
 def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, y,
               train, validation, fold, error_policy, failure_dir, *, equivalent_fold=None,
-              pair_recovery=None):
+              pair_recovery=None, fold_joblib=None):
     folder = Path(folder)
     with _Lease(folder / 'locks' / (task + '.lock')):
         owner = _read_json(folder / 'owner.json')
@@ -1753,7 +1854,14 @@ def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, 
             context.attempt = attempt
         fold_receipt_committed = False
         try:
-            with threadpool_limits(limits=1):
+            # Use the same implicit job count and nesting level in a serial
+            # fold and an outer worker. Ordinary explicit child requests can
+            # still use threads under the recorded threading backend.
+            policy = fold_joblib if fold_joblib is not None else {'backend': 'sequential'}
+            backend = ThreadingBackend if policy['backend'] == 'threading' else SequentialBackend
+            with (threadpool_limits(limits=1),
+                  parallel_config(backend=backend(nesting_level=1), n_jobs=1)):
+                _check_fold_capacity(policy)
                 observed_runtime = _stable(runtime_fingerprint(check_inventory=False))
                 if observed_runtime != runtime:
                     raise CheckpointError('Worker runtime differs from the frozen CV identity'
@@ -1779,6 +1887,7 @@ def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, 
                     if error_policy != 'nan' or failure['category'] not in ('ineligible_selection', 'ineligible_subset'):
                         raise CheckpointError('Unexpected ineligible result')
                 # Check core package/native guards and newly loaded pools before committing.
+                _check_fold_capacity(policy)
                 observed_runtime = _stable(runtime_fingerprint(check_inventory=False))
                 if observed_runtime != runtime:
                     raise CheckpointError('Worker runtime changed during the fit'
@@ -1869,8 +1978,10 @@ def _reuse_fold(folder, identity, runtime, token, task, parameters, fold, proof,
         return record, False
 
 
+@_with_worker_config
 def _fit_fold_group(folder, identity, runtime, token, estimator, X, y, error_policy,
-                    failure_dir, members, source_task=None, *, pair_recovery=None):
+                    failure_dir, members, source_task=None, *, pair_recovery=None,
+                    fold_joblib=None):
     """Dispatch one representative, then commit aliases; never reuse failures."""
     completed = []
     if pair_recovery is not None and source_task is None:
@@ -1885,7 +1996,8 @@ def _fit_fold_group(folder, identity, runtime, token, estimator, X, y, error_pol
                                  validation_size=len(validation))
         else:
             result = _fit_fold(folder, identity, runtime, token, task, estimator, parameters,
-                               X, y, train, validation, fi, error_policy, failure_dir, equivalent_fold=proof, pair_recovery=pair_recovery)
+                               X, y, train, validation, fi, error_policy, failure_dir,
+                               equivalent_fold=proof, pair_recovery=pair_recovery, fold_joblib=fold_joblib)
             if proof is not None and result[0]['state'] == 'complete':
                 source_task = task
         if pair_recovery is not None and 'equivalent_reuse' in result[0]:
@@ -1953,7 +2065,8 @@ class _EntryImportPreparation:
             raise CheckpointError('Invalid entry import preparation result')
         # The caller has completed its first parent fingerprint and original
         # manifest validation. This is the only estimator-bearing submission.
-        self.pending = self.pool([delayed(_execution_runtime_probe)(estimator)])
+        self.pending = self.pool([
+            delayed(_execution_runtime_probe)(estimator, worker_config=_capture_worker_config())])
         result = list(self.pending)
         self.pending = None
         if len(result) != 1:
@@ -2011,6 +2124,12 @@ class CheckpointedCV:
     identity remains exact; coordinator-only native pools are session provenance.
     New parallel runs establish one worker runtime before fitting. Resume uses
     that saved runtime and every actual worker checks it before and after work.
+    Workers inherit the caller's scikit-learn configuration. Resume requires
+    the same configuration and a checkpoint that recorded it.
+    Joblib defaults to one inner job during fold fitting and scoring. Explicit
+    estimator job counts can use threads with default NumPy error modes.
+    Nondefault modes, an enclosing sequential backend, or an already nested
+    caller keep ordinary inner joblib work on the fold thread.
     Explicit random seeds are required whenever an estimator exposes a
     random_state parameter.
 
@@ -2040,6 +2159,13 @@ class CheckpointedCV:
     folds; any ineligible seed makes the candidate ineligible. Candidate grids
     cannot tune that seed or replace its containing estimator. The default
     ``cv_seeds=None`` keeps the ordinary single-seed behavior.
+
+    A completed search's ``checkpoint_summary_['eligibility']`` counts distinct
+    candidates and committed candidate/seed/fold outcomes. Duplicate candidate
+    tasks within one search are rejected. A candidate contributes at most once
+    to the excluded count and once to each observed cause across its cells.
+    Single-seed summaries list each configured binary ensemble's sampling seed
+    in candidate order. An entry is null when an ensemble seed is unavailable.
 
     In multi-seed results, ``seed_results_`` and its summary copy use explicitly
     labeled candidate/seed/fold axes and expose actual receipt task identities,
@@ -2160,7 +2286,8 @@ class CheckpointedCV:
                              'folds': [{'train': array_fingerprint(t), 'validation': array_fingerprint(v)} for t, v in self.folds],
                              'estimator': _stable(self.estimator), 'error_policy': self.error_policy,
                              'scoring': 'accuracy', 'accuracy_aggregation': ACCURACY_AGGREGATION,
-                             'native_threads': 1, 'runtime': self.execution_runtime,
+                             'native_threads': 1, 'fold_joblib': _fold_joblib_policy(),
+                             'runtime': self.execution_runtime,
                              'provenance': _stable(self.provenance)}
             if self.pair_recovery:
                 self.identity['pair_recovery'] = deepcopy(self._pair_recovery_config)
@@ -2183,6 +2310,7 @@ class CheckpointedCV:
                 'identity_sha256': self.identity_sha256, 'owner_token': token,
                 'policy': _RUNTIME_ROLE_POLICY, 'runtime': self.runtime,
                 'execution_runtime_sha256': _digest(self.execution_runtime),
+                'fold_joblib': dict(self.identity['fold_joblib']),
                 'pid': os.getpid(), 'started_at': _now()}
             self._runtime_session_path = self.folder / 'sessions' / (token + '.json')
             if self._runtime_session_path.exists():
@@ -2259,6 +2387,7 @@ class CheckpointedCV:
     def _check_runtime(self):
         if (_canonical(self.execution_runtime) != _canonical(self.identity.get('runtime'))
                 or _digest(self.execution_runtime) != self._runtime_session['execution_runtime_sha256']
+                or self.identity.get('fold_joblib') != self._runtime_session['fold_joblib']
                 or self.token != self._runtime_session['owner_token']
                 or _canonical(self.runtime) != _canonical(self._runtime_session['runtime'])
                 or _canonical(_read_receipt(self._runtime_session_path, self.identity_sha256))
@@ -2300,6 +2429,9 @@ class CheckpointedCV:
         if not candidates:
             raise ValueError('At least one candidate is required')
         expanded, profiles = [], []
+        _, terminal_path, _ = ensemble_parameter_path(self.estimator)
+        other_parameter = self.seed_parameter.split('__') != [*terminal_path, 'random_state']
+        terminal_seeds = []
         ancestors = _seed_ancestors(self.seed_parameter)
         for parameters in candidates:
             validate_seed_parameters(parameters, self.seed_parameter)
@@ -2307,6 +2439,8 @@ class CheckpointedCV:
             original = candidate.get_params(deep=True)
             candidate.set_params(**parameters)
             profiles.append(dwd_stopping_profile(candidate, seeds=self.cv_seeds, seed_parameter=self.seed_parameter))
+            if other_parameter:
+                terminal_seeds.append(self._report_seed(candidate, profiles[-1]))
             changed = candidate.get_params(deep=True)
             if (any(changed.get(path) is not original[path] for path in ancestors)
                     or self.seed_parameter not in changed
@@ -2317,6 +2451,8 @@ class CheckpointedCV:
                                  {**parameters, self.seed_parameter: seed}.items()})
         raw = self._search_single_seed(expanded, stage=stage, _include_records=True)
         search = self._aggregate_seeds(candidates, raw, started)
+        if other_parameter:
+            search.checkpoint_summary_['candidate_sampling_seeds'] = terminal_seeds
         if any(profiles):
             self._stationarity_results(search.cv_results_, profiles, raw._fold_records_, self.cv_seeds)
         if search.work_summary_ is not None:
@@ -2334,7 +2470,7 @@ class CheckpointedCV:
         pairs_per_fold = []
         if any(profile and profile['ovo'] for profile in profiles):
             for train, _ in self.folds:
-                classes = len(np.unique(_comparison_labels(_discrete_training_labels(self.y[train]))))
+                classes = len(training_classes(self.y[train]))
                 pairs_per_fold.append(classes * (classes - 1) // 2)
         coverage = []
         for index, profile in enumerate(profiles):
@@ -2346,6 +2482,24 @@ class CheckpointedCV:
                            for si, seed in enumerate(draws) for fold in range(len(self.folds)))
             coverage.append(candidate_stationarity(profile, pairs_per_fold, evaluations))
         results['stationarity'] = coverage
+
+    @staticmethod
+    def _report_eligibility(summary, records, candidate_count, seed_count):
+        try:
+            summary['eligibility'] = summarize_eligibility(
+                records, candidate_count=candidate_count, seed_count=seed_count)
+        except Exception as error:
+            # Scores and ranks come from the validated receipts. A missing
+            # optional summary must not discard that completed stage.
+            summary['eligibility'] = None
+            summary['eligibility_error'] = type(error).__name__
+
+    @staticmethod
+    def _report_seed(candidate, profile):
+        try:
+            return ensemble_sampling_seed(candidate, stopping_profile=profile)
+        except Exception as error:
+            return {'reporting_status': 'unavailable', 'error_type': type(error).__name__}
 
     def _aggregate_seeds(self, candidates, raw, started):
         n_candidates, n_seeds, n_folds = len(candidates), len(self.cv_seeds), len(self.folds)
@@ -2397,6 +2551,7 @@ class CheckpointedCV:
                            'executed_folds': sum(not reused and 'equivalent_reuse' not in row for row, reused in selected),
                            'equivalent_reused_folds': sum('equivalent_reuse' in row for row, _ in selected)})
         summary = dict(raw.checkpoint_summary_)
+        self._report_eligibility(summary, records, n_candidates, n_seeds)
         summary.update(candidate_count=n_candidates, seed_count=n_seeds,
                        evaluation_count=n_candidates * n_seeds * n_folds,
                        seed_policy=self._seed_policy(), seed_counts=counts,
@@ -2417,6 +2572,8 @@ class CheckpointedCV:
     def _search_single_seed(self, candidate_grid, *, stage='cv', _include_records=False):
         self._active()
         self._check_runtime()
+        if _fold_joblib_policy() != self.identity['fold_joblib']:
+            raise CheckpointError('Fold joblib policy changed during this run')
         candidates = list(ParameterGrid(candidate_grid))
         if not candidates:
             raise ValueError('At least one candidate is required')
@@ -2442,12 +2599,14 @@ class CheckpointedCV:
                     missing, alias_paths, [len(v) for _, v in self.folds])
                 for saved in restored_sources:
                     sources.setdefault(saved['equivalent_fold']['key'], saved['task_sha256'])
-        work, records, seen, profiles = [], {}, set(), []
+        work, records, seen, profiles, sampling_seeds = [], {}, set(), [], []
         for candidate_index, parameters in enumerate(candidates):
             # Validate changed estimator parameters, including any newly unseeded setting.
             candidate = clone(self.estimator).set_params(**parameters)
             if not _include_records:
-                profiles.append(dwd_stopping_profile(candidate))
+                profile = dwd_stopping_profile(candidate)
+                profiles.append(profile)
+                sampling_seeds.append(self._report_seed(candidate, profile))
             candidate_identity = _stable(candidate)
             if self.pair_recovery:
                 from pair_recovery import validate_supported
@@ -2475,7 +2634,11 @@ class CheckpointedCV:
                     work.append((candidate_index, fold, task, parameters, train, validation, proof))
         started = perf_counter()
         # Workers commit each result before returning; bounded dispatch never queues an unbounded grid.
+        fold_options = dict(pair_recovery=self._pair_recovery_config,
+                            fold_joblib=self.identity['fold_joblib'])
         with parallel_config(backend='loky', inner_max_num_threads=1), threadpool_limits(limits=1):
+            # Joblib may advance these generators from a dispatch callback thread.
+            worker_config = _capture_worker_config() if self.jobs > 1 else None
             if self.reuse_equivalent_folds:
                 groups = {}
                 for member in work:
@@ -2487,11 +2650,12 @@ class CheckpointedCV:
                              str(self.folder.parent / 'failures'))
                 if self.jobs == 1:
                     for key, members in groups.items():
-                        for ci, fi, result in _fit_fold_group(*arguments, members, sources.get(key), pair_recovery=self._pair_recovery_config):
+                        for ci, fi, result in _fit_fold_group(*arguments, members, sources.get(key), **fold_options):
                             records[ci, fi] = result
                 else:
                     completed = Parallel(n_jobs=self.jobs, pre_dispatch=self.jobs, batch_size=1)(
-                        delayed(_fit_fold_group)(*arguments, members, sources.get(key), pair_recovery=self._pair_recovery_config)
+                        delayed(_fit_fold_group)(*arguments, members, sources.get(key),
+                            worker_config=worker_config, **fold_options)
                         for key, members in groups.items())
                     for group in completed:
                         for ci, fi, result in group:
@@ -2501,13 +2665,13 @@ class CheckpointedCV:
                     records[ci, fi] = _fit_fold(self.folder, self.identity_sha256, self.execution_runtime, self.token,
                         task, self.estimator, params, self.X, self.y, train, validation, fi,
                         self.error_policy, str(self.folder.parent / 'failures'),
-                        pair_recovery=self._pair_recovery_config)
+                        **fold_options)
             else:
                 completed = Parallel(n_jobs=self.jobs, pre_dispatch=self.jobs, batch_size=1)(
                     delayed(_fit_fold)(self.folder, self.identity_sha256, self.execution_runtime, self.token,
                         task, self.estimator, params, self.X, self.y, train, validation, fi,
                         self.error_policy, str(self.folder.parent / 'failures'),
-                        pair_recovery=self._pair_recovery_config)
+                        worker_config=worker_config, **fold_options)
                     for ci, fi, task, params, train, validation, _ in work)
                 for (ci, fi, *_), result in zip(work, completed):
                     records[ci, fi] = result
@@ -2566,8 +2730,11 @@ class CheckpointedCV:
                                  checkpoint_summary_=summary, work_summary_=work_summary)
         if _include_records:
             search._fold_records_ = records
-        elif any(profiles):
-            self._stationarity_results(results, profiles, records, None)
+        else:
+            self._report_eligibility(summary, records, n_candidates, 1)
+            summary['candidate_sampling_seeds'] = sampling_seeds
+            if any(profiles):
+                self._stationarity_results(results, profiles, records, None)
         if np.any(valid):
             index = int(max(np.flatnonzero(valid), key=lambda i: score_value(results, i)))
             search.best_index_, search.best_params_, search.best_score_ = index, results['params'][index], float(means[index])

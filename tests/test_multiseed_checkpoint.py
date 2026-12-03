@@ -19,16 +19,18 @@ EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 if str(EXAMPLES) not in sys.path:
     sys.path.insert(0, str(EXAMPLES))
 import cv_checkpoint as checkpoint
-from ensemble_dwd import IneligibleSelectionError
+from ensemble_dwd import IneligibleSelectionError, IneligibleSubsetError
 
 
 class SeededClassifier(ClassifierMixin, BaseEstimator):
     events = []
     interrupt_at = None
 
-    def __init__(self, offset=0., invalid_seed=None, random_state=42, label='a'):
+    def __init__(self, offset=0., invalid_seed=None, random_state=42, label='a',
+                 invalid_subset_seed=None):
         self.offset = offset
         self.invalid_seed = invalid_seed
+        self.invalid_subset_seed = invalid_subset_seed
         self.random_state = random_state
         self.label = label
 
@@ -38,6 +40,8 @@ class SeededClassifier(ClassifierMixin, BaseEstimator):
             raise KeyboardInterrupt('deliberate seed-fold interruption')
         if self.random_state == self.invalid_seed:
             raise IneligibleSelectionError('deliberate ineligible seed')
+        if self.random_state == self.invalid_subset_seed:
+            raise IneligibleSubsetError('deliberate single-class subset')
         self.classes_ = np.unique(y)
         self.n_features_in_ = X.shape[1]
         self.threshold_ = self.offset + np.random.RandomState(self.random_state).uniform(-1., 1.)
@@ -90,6 +94,27 @@ class MultiSeedCheckpointTests(unittest.TestCase):
         # that no run files were written.
         (Path(options['run_dir']) / 'failures').mkdir(parents=True, exist_ok=True)
         return store
+
+    def test_failed_optional_counts_preserve_single_and_repeated_seed_rankings(self):
+        for seeds in (None, self.seeds):
+            with self.subTest(seeds=seeds):
+                options = {'run_dir': self.run / ('single' if seeds is None else 'repeated'),
+                           'cv_seeds': seeds, 'seed_parameter': None if seeds is None else 'model__random_state'}
+                with self.session(**options) as store:
+                    first = store.search(self.grid)
+                with self.session(**options, resume=True) as store, \
+                        patch.object(checkpoint, 'summarize_eligibility', side_effect=ValueError), \
+                        patch.object(checkpoint, 'ensemble_sampling_seed', side_effect=RuntimeError):
+                    result = store.search(self.grid)
+                self.assertIsNone(result.checkpoint_summary_['eligibility'])
+                self.assertEqual(result.checkpoint_summary_['eligibility_error'], 'ValueError')
+                self.assertEqual(result.best_index_, first.best_index_)
+                np.testing.assert_array_equal(result.cv_results_['mean_test_score'],
+                                              first.cv_results_['mean_test_score'])
+                self.assertEqual(result.checkpoint_summary_['new_folds'], 0)
+                if seeds is None:
+                    self.assertEqual(result.checkpoint_summary_['candidate_sampling_seeds'],
+                                     [{'reporting_status': 'unavailable', 'error_type': 'RuntimeError'}] * 2)
 
     def test_validation_normalizes_without_mutating_input(self):
         for values in ([0, np.int64(4)], (0, 4), np.array([0, 4], dtype=np.uint64)):
@@ -202,6 +227,24 @@ class MultiSeedCheckpointTests(unittest.TestCase):
         self.assertEqual(resumed.checkpoint_summary_['reused_folds'], 12)
         np.testing.assert_array_equal(resumed.cv_results_['mean_test_score'], result.cv_results_['mean_test_score'])
         self.assertEqual({path.name: path.read_bytes() for path in (self.run / 'failures').glob('*.json')}, failures)
+
+    def test_one_candidate_with_two_causes_across_seeds_counts_once(self):
+        grid = [{'model__invalid_seed': [4], 'model__invalid_subset_seed': [8]},
+                {'model__offset': [0.]}]
+        with self.session() as store:
+            result = store.search(grid)
+        summary = result.checkpoint_summary_['eligibility']
+        self.assertEqual(summary['candidates'], {
+            'evaluated': 2, 'fully_eligible': 1, 'excluded': 1,
+            'by_cause': {'ineligible_selection': 1, 'ineligible_subset': 1}})
+        self.assertEqual(summary['evaluations'], {
+            'committed': 12, 'eligible': 8, 'ineligible': 4,
+            'by_cause': {'ineligible_selection': 2, 'ineligible_subset': 2}})
+        self.assertEqual(result.best_index_, 1)
+        with self.session(resume=True) as store:
+            replay = store.search(grid)
+        self.assertEqual(len(SeededClassifier.events), 12)
+        self.assertEqual(replay.checkpoint_summary_['eligibility'], summary)
 
     def test_seed_or_ancestor_replacement_is_rejected_before_any_fit(self):
         alternatives = [

@@ -79,7 +79,7 @@ class InterruptionCleanupTests(unittest.TestCase):
                 calls = ToyBinary.prediction_calls
                 interruption = exception('preserve this interruption')
 
-                def interrupt(*args):
+                def interrupt(*args, **kwargs):
                     self.assertTrue(hasattr(model, 'n_features_in_'))
                     raise interruption
 

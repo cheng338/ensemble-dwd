@@ -117,6 +117,7 @@ def main():
     install = commands.add_parser('install')
     install.add_argument('--wheel-dir', required=True)
     install.add_argument('--extras', default='')
+    install.add_argument('--dwd-wheel-dir', help='Bind the Ensemble install to this DWD artifact.')
     bundle = commands.add_parser('bundle')
     bundle.add_argument('--source', default='.')
     bundle.add_argument('--destination', required=True)
@@ -132,7 +133,10 @@ def main():
         target = str(single_wheel(args.wheel_dir))
         if args.extras:
             target += '[' + args.extras + ']'
-        subprocess.run([sys.executable, '-m', 'pip', 'install', target], check=True)
+        targets = [target]
+        if args.dwd_wheel_dir:
+            targets.append(str(single_wheel(args.dwd_wheel_dir)))
+        subprocess.run([sys.executable, '-m', 'pip', 'install', *targets], check=True)
     elif args.command == 'bundle':
         print(prepare_bundle(args.source, args.destination))
     else:

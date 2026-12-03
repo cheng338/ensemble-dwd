@@ -8,6 +8,11 @@ The default, `base_jobs=1`, keeps sequential base fitting. The actual worker
 count cannot exceed `M`. Each parallel worker uses one native numerical thread;
 the caller's native limits are restored before the fresh final fit.
 
+Each parallel base worker enters `dwd.reporting.serial_reporting()` during
+the learner fit. Eligible dense paired reporting uses the one-thread limit
+the worker has already established. The final fit uses the caller's
+reporting policy.
+
 This is a scheduling option. It preserves the sampled disjoint subsets, learner
 parameters, consensus accumulation in original base order, stable row-selection
 order and final-refit procedure. Numerical acceptance criteria are unchanged.
@@ -16,15 +21,32 @@ bitwise equivalence is not promised for arbitrary inputs or runtimes.
 
 Each eligible internal base task uses a snapshot of the calling thread's four
 NumPy error modes and its registered callback or logger, including an absent
-handler. Prior worker state is restored when the task returns or raises.
+handler. A named kernel defaults to one job per private base worker even
+when the caller's joblib context has a larger default. An explicit kernel
+job count respects the caller's backend. Under a sequential backend the
+kernel runs on the base worker; larger supported counts retain the kernel's
+threaded execution. When bases run on the caller, implicit kernel jobs follow
+the caller's own joblib context. Custom joblib
+dispatch keeps base fitting on the caller. The binary DWD base cache records
+the effective kernel count and bypasses custom dispatch.
+The cache and private base workers accept plain string keys in exact
+`dict`, `OrderedDict` and `defaultdict` kernel options. An `OrderedDict`
+with attached instance attributes can override lookup methods. It and other custom mappings
+keep base fitting on the caller and bypass the base cache so the kernel
+receives the mapping through its usual keyword expansion.
+If the float64 sum overflows, the caller re-scores the bases under their
+kernel job count to recover the mean. The final model fit uses the caller's
+own joblib settings.
+Prior worker state is restored when the task returns or raises.
 Base scoring retains the sequential path's local overflow/invalid ignore mask;
 other error modes continue to follow the caller's settings.
 
 Callbacks and loggers are shared by reference and may be invoked concurrently.
 They must tolerate concurrent calls; serial invocation order and identical
-event counts are not guaranteed. This propagation applies to internal DWD base
-tasks, not the separate `OvOClassifier` joblib dispatch or arbitrary caller
-context variables.
+event counts are not guaranteed. Set `base_jobs=1` when the handler requires
+the calling thread. The outer `OvOClassifier` keeps its pair loop on the
+caller when a handler is installed. Its binary children still honor their
+own `base_jobs` setting.
 
 ## Runtime ownership and resource planning
 

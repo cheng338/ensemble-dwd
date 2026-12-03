@@ -22,13 +22,13 @@ from joblib import hash as parameter_hash, parallel_config
 from sklearn.base import clone
 from sklearn.model_selection import ParameterGrid
 from threadpoolctl import threadpool_limits
-from dwd._validation import _SparseTextObservations
+from dwd.label_reporting import has_sparse_text_domain
 from cv_checkpoint import (CheckpointedCV, validate_cv_seeds, validate_seed,
                            validate_seed_parameters, check_selection_state)
 
 from search_support import (_io_path, _resolved_public_path, bare_parameters, data_fingerprint,
                             exception_details, exception_message, parameter_snapshot,
-                            record_failure, write_failure_json,
+                            NoFullyEligibleCandidateError, record_failure, write_failure_json,
                             write_json_atomic)
 from tune_mnist import fully_valid_candidate_mask, ranked_valid_indices
 from search_support import (score_value, score_token, token_value, comparable_tokens, equal_score_tokens,
@@ -40,10 +40,11 @@ from ratio_refinement import (RatioRefinementConfig, next_ratio_stage,
 from numerical_confirmation import (NumericalConfirmationConfig, validate_confirmation,
                                     run_numerical_confirmation)
 from work_reporting import (aggregate_work_summaries, summarize_cache_diagnostics)
-from evaluation_reporting import (classification_report, numerical_check_summary, refit_stationarity,
-                                  selection_composition)
+from evaluation_reporting import (aggregate_eligibility, classification_report, ensemble_parameter_path,
+                                  ensemble_sampling_seed, numerical_check_summary, refit_stationarity,
+                                  sampling_seed_value, selection_composition)
 from stage_reporting import (candidate_budget, grid_proposal, publish_report,
-                             safe_report, workload_plan)
+                             safe_report, warn_reporting_failure, workload_plan)
 from near_coordinates import disclose
 from phase_threads import (clone_final_model, clone_risk_paths, configure_final_model,
                            final_fit_threads, final_thread_policy_sha256,
@@ -516,13 +517,11 @@ def next_search_stage(results, initial_grid, config, state=None):
                 return answer
             def describe():
                 proposal = grid_proposal(grids, seen, config.max_candidates - len(records), candidates)
-                admitted = answer['review'] is None
-                return {'kind': kind, 'decision': 'scheduled' if admitted else 'refused',
-                        'stopping_reason': None if admitted else answer['review']['stopping_reason'],
-                        'proposal': proposal,
+                return {'proposal': proposal,
                         'budget': candidate_budget(config.max_candidates, len(records),
-                                                   proposal['new_candidate_count'], admitted)}
-            answer['proposal_report'] = safe_report(describe)
+                                                   proposal['new_candidate_count'], False)}
+            answer['proposal_report'] = {'kind': kind, 'decision': 'refused',
+                'stopping_reason': answer['review']['stopping_reason'], **safe_report(describe)}
             return answer
 
         if candidates is None:
@@ -646,6 +645,59 @@ def _check_folds(folds, n_rows):
     return materialized
 
 
+def _sampling_protocol(checkpoint, grid, controlled_parameter, cv_seeds, refit_seed, explicit_refit_seed):
+    """Describe the planned draws separately from the frozen row partitions."""
+    _, terminal_path, _ = ensemble_parameter_path(checkpoint.estimator)
+    parameter_path = [*terminal_path, 'random_state']
+    parameter = '__'.join(parameter_path)
+    initial_seed = ensemble_sampling_seed(checkpoint.estimator)
+    controls_ensemble = (cv_seeds is not None and initial_seed is not None
+                         and controlled_parameter.split('__') == parameter_path)
+    if controls_ensemble:
+        cv = {'policy': 'ordered_seeds', 'seeds': list(cv_seeds),
+              'aggregation': 'mean_seeds_within_fold_then_mean_folds'}
+        refit = {'policy': 'explicit_refit_seed' if explicit_refit_seed else 'original_estimator_seed',
+                 'seed': refit_seed}
+    else:
+        # Single-draw searches may tune random_state or replace its containing
+        # pipeline step. Completed stages record the effective value per candidate.
+        # Compare components the way sklearn routes set_params. A step name
+        # ending in an underscore can otherwise alias a different joined path.
+        paths = [name.split('__') for name in grid]
+        if any(path == parameter_path[:len(path)] or
+               (path[-1] == 'steps' and path[:-1] == parameter_path[:len(path) - 1]) for path in paths):
+            cv = {'policy': 'candidate_parameter', 'seeds_per_candidate': 1,
+                  'stage_seed_field': 'checkpoint.candidate_sampling_seeds'}
+            if parameter_path in paths:
+                cv['configured_seeds'] = [sampling_seed_value(value) for value in grid[parameter]]
+            refit = {'policy': 'selected_candidate_seed'}
+        else:
+            cv = ({'policy': 'estimator_seed', 'seeds': [initial_seed]} if initial_seed is not None
+                  else {'policy': 'unavailable'})
+            refit = {'policy': cv['policy'], 'seed': initial_seed}
+    if cv['policy'] == 'unavailable':
+        parameter, parameter_path = None, None
+    protocol = {'seed_parameter': parameter, 'terminal_seed_path': parameter_path, 'cv': cv, 'final_refit': refit,
+                'training_data': checkpoint.identity['data'], 'folds': checkpoint.identity['folds']}
+    if cv_seeds is not None and not controls_ensemble:
+        protocol['other_seed_parameter'] = {
+            'parameter': controlled_parameter, 'path': controlled_parameter.split('__'), 'cv_seeds': list(cv_seeds),
+            'refit_seed': refit_seed, 'aggregation': 'mean_seeds_within_fold_then_mean_folds'}
+    return protocol
+
+
+def _refused_stage(proposal):
+    detail = proposal.get('proposal_report') or {}
+    counts = detail.get('proposal') or {}
+    reason = proposal['review']['stopping_reason']
+    if detail.get('decision') != 'refused':
+        return None
+    return {'stage': detail.get('kind'), 'reason': reason,
+            'proposed_candidates': counts.get('new_candidate_count'),
+            'proposed_candidates_lower_bound': counts.get('new_candidate_count_lower_bound'),
+            'dispatched_evaluations': 0}
+
+
 def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         run_dir, *, config=None, jobs=1, error_policy='nan',
                         settings=None, verbose=0, resume=False,
@@ -735,6 +787,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         confirmation_profile = validate_confirmation(
             pipeline, grid, config, numerical_confirmation)
     cv_seeds = validate_cv_seeds(cv_seeds)
+    explicit_refit_seed = refit_seed is not None
     seed_parameter = None
     if cv_seeds is None:
         if refit_seed is not None:
@@ -759,7 +812,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     y_train = preserve_text_sequence(y_train)
     X_test = np.array(X_test, copy=True)
     y_test = preserve_text_sequence(y_test)
-    y_test = np.array(y_test, copy=True, subok=isinstance(y_test, _SparseTextObservations))
+    y_test = np.array(y_test, copy=True, subok=has_sparse_text_domain(y_test))
     X_test.setflags(write=False)
     y_test.setflags(write=False)
     identity = {'training': data_fingerprint(X_train, y_train),
@@ -814,6 +867,78 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     scoring_work = {'state': 'not_started', 'attempted': False, 'wall_seconds': 0.0}
     active_work = None
     historical_work = None
+    refused_stage = None
+    original_finished = False
+    selected_index = None
+    confirmation_eligibility = None
+
+    def eligibility_snapshot(state, reason):
+        # The adaptive proposal excludes every previously admitted parameter
+        # identity. Rebuilding stages on resume therefore counts each once.
+        finished = [stage for stage in work_stages if stage.get('eligibility') is not None]
+        original = aggregate_eligibility(stage['eligibility'] for stage in finished)
+        missing = [stage['name'] for stage in work_stages if stage.get('eligibility') is None]
+        original.update(coverage='complete', completed_stages=[stage['name'] for stage in finished],
+                        stages_without_counts=missing, refused_stage=refused_stage, incomplete_stage=None)
+        if refused_stage is not None:
+            original['coverage'] = 'refused_before_dispatch'
+        if missing or not original_finished:
+            original['coverage'] = 'completed_stages_only'
+        child = aggregate_eligibility([confirmation_eligibility] if confirmation_eligibility is not None else [])
+        child.update(state=confirmation_work['state'], coverage=confirmation_work['state'],
+                     profile=confirmation_profile, incomplete_stage=None)
+        if confirmation_eligibility is not None:
+            child['coverage'] = 'complete'
+        elif confirmation_work['state'] in ('stable', 'needs_review'):
+            child['coverage'] = ('not_dispatched' if confirmation_work.get('candidate_count', 0) < 2
+                                 else 'completed_stages_only')
+        if active_work is not None and active_work['kind'] in ('original_search', 'numerical_confirmation'):
+            scope = original if active_work['kind'] == 'original_search' else child
+            scope.update(coverage='completed_stages_only', incomplete_stage={
+                'stage': active_work['name'], 'planned_candidates': active_work['planned_candidates'],
+                'planned_evaluations': active_work['planned_candidates'] * len(folds) * (len(cv_seeds) if cv_seeds else 1),
+                'committed_evaluations': None})
+            if scope is child:
+                child['state'] = state
+        return {'schema': 1, 'state': state, 'phase': phase, 'stopping_reason': reason,
+                'best_candidate_index': int(ranked[0]) if len(ranked) else None,
+                'selected_candidate_index': selected_index, 'sampling': sampling,
+                'original_search': original, 'numerical_confirmation': child,
+                'interpretation': ('Totals cover completed logical stages. A candidate is excluded once if any '
+                                   'required fold or seed is ineligible. Candidate causes can overlap. '
+                                   'Each logical evaluation contributes once, including reuse and replay.')}
+
+    def publish_eligibility(summary):
+        path = run_dir / 'eligibility-summary.json'
+        publish_report(path, lambda: summary)
+        try:
+            protocol = summary.get('sampling', {})
+            if 'cv' in protocol:
+                cv, final = protocol['cv'], protocol['final_refit']
+                print(f"Sampling on {len(protocol['folds'])} fixed folds: CV {cv.get('seeds', cv['policy'])}, "
+                      f"final refit {final.get('seed', final['policy'])} ({final['policy']}).", flush=True)
+                other = protocol.get('other_seed_parameter')
+                if other is not None:
+                    print(f"Repeated CV varies {other['parameter']} over {other['cv_seeds']}, "
+                          f"with refit value {other['refit_seed']}.", flush=True)
+            for scope in ('original_search', 'numerical_confirmation'):
+                counts = summary.get(scope)
+                if counts is None or counts['coverage'] in ('not_requested', 'not_started'):
+                    continue
+                c, e = counts['candidates'], counts['evaluations']
+                print(f"{scope} eligibility ({counts['coverage']}): {c['excluded']}/{c['evaluated']} "
+                      f"candidates excluded, {e['ineligible']}/{e['committed']} fold/seed evaluations "
+                      f"ineligible. Report: {path}", flush=True)
+        except Exception as error:
+            warn_reporting_failure(error)
+
+    def publish_failure_eligibility(state, reason):
+        # A primary exception is already unwinding. Even a reporting error's
+        # __str__ or warning sink can raise KeyboardInterrupt or SystemExit.
+        try:
+            publish_eligibility(safe_report(lambda: eligibility_snapshot(state, reason)))
+        except BaseException:
+            pass
 
     def work_snapshot(state, *, snapshot_point='before_summary_publication'):
         now = perf_counter()
@@ -878,8 +1003,10 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         return summary
 
     def evaluate(label, candidates, proposal_report=None):
-        nonlocal phase, last_search, active_work, accumulated, ranked
+        nonlocal phase, last_search, active_work, accumulated, ranked, original_finished
         phase = label + '_cv'
+        active_work = {'kind': 'original_search', 'name': label, 'started': perf_counter(),
+                       'planned_candidates': len(candidates)}
         write_json_atomic(run_dir / 'status.json', {
             'state': 'running', 'phase': phase, 'new_candidates': len(candidates),
             'completed_candidates': len(rows)}, replace=True)
@@ -901,10 +1028,11 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                                       'completed_pairs': pair_recovery}),
         }, announce=True)
         started = perf_counter()
-        active_work = {'kind': 'original_search', 'name': label, 'started': started}
+        active_work['started'] = started
         search = checkpoint.search(candidate_grid, stage=label)
         elapsed = perf_counter() - started
         work_stages.append({'name': label, 'wall_seconds': elapsed,
+                            'eligibility': search.checkpoint_summary_.get('eligibility'),
                             'work_summary': deepcopy(search.checkpoint_summary_.get('work_summary'))})
         active_work = None
         current = search.cv_results_
@@ -933,12 +1061,14 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         last_search = search
         searches[label] = search
         if not len(ranked):
-            raise ValueError('No candidate has finite scores on every validation fold.')
+            original_finished = True
+            raise NoFullyEligibleCandidateError('No candidate has finite scores on every validation fold.')
         print(f'{label}: best accumulated CV accuracy {rows[int(ranked[0])]["mean_test_score"]:.6f}; '
               f'{elapsed:.3f} seconds.', flush=True)
 
     def execute():
         nonlocal phase, policy_state, ratio_policy_state, review, active_work, historical_work, final_runtime
+        nonlocal refused_stage, selected_index, confirmation_eligibility, original_finished
         if resume:
             phase = 'final_thread_preflight'
             preflight_final_native_threads(final_native_threads, pipeline,
@@ -954,6 +1084,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                 if review is None:
                     evaluate(proposal['phase'], proposal['candidates'], proposal.get('proposal_report'))
                 elif review['state'] != 'accepted':
+                    refused_stage = _refused_stage(proposal)
                     publish_report(run_dir / 'coefficient-refused-stage.json', lambda: {
                         'schema': 1, 'scope': 'refused_coefficient_stage',
                         'decision': review['state'], 'stopping_reason': review['stopping_reason'],
@@ -973,6 +1104,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                     review = proposal['review']
                     if review is not None:
                         if review['state'] != 'accepted':
+                            refused_stage = _refused_stage(proposal)
                             publish_report(run_dir / 'ratio-refused-stage.json', lambda: {
                                 'schema': 1, 'scope': 'refused_ratio_stage',
                                 'decision': review['state'], 'stopping_reason': review['stopping_reason'],
@@ -983,6 +1115,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         break
                     evaluate(proposal['phase'], proposal['candidates'], proposal.get('proposal_report'))
 
+            original_finished = True
             results = accumulated
             check_selection_state()
             index = int(ranked[0]) if len(ranked) else None
@@ -1039,7 +1172,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         'max_confirmation_candidates': numerical_confirmation.top_k,
                         'confirmation_max_iter': numerical_confirmation.max_iter}, replace=True)
                     active_work = {'kind': 'numerical_confirmation', 'name': 'numerical_confirmation',
-                                   'started': perf_counter()}
+                                   'started': perf_counter(),
+                                   'planned_candidates': min(len(ranked), numerical_confirmation.top_k)}
                     check_selection_state()
                     confirmation_report = run_numerical_confirmation(
                         pipeline=checkpoint.estimator, results=results, rows=rows, searches=searches,
@@ -1048,6 +1182,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         error_policy=error_policy, resume=resume, cv_seeds=cv_seeds,
                         seed_parameter=seed_parameter, reuse_equivalent_folds=reuse_equivalent_folds,
                         parent_identity=checkpoint.identity_sha256, **pair_options)
+                    confirmation_eligibility = confirmation_report.get('checkpoint_summary', {}).get('eligibility')
                     confirmation_work.update(
                         state=confirmation_report['state'], candidate_count=confirmation_report['candidate_count'],
                         wall_seconds=perf_counter() - active_work['started'],
@@ -1082,11 +1217,19 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                       'selected_search': None if selection is None else searches[selection['source_stage']],
                       'last_search': last_search, **ratio_payload, **confirmation_payload}
             if review['state'] == 'needs_review':
+                phase = 'parameter_review'
                 write_json_atomic(run_dir / 'status.json', {**review, 'phase': 'parameter_review'}, replace=True)
                 print('Search held: ' + '; '.join(review['reasons']), flush=True)
+                result['eligibility_summary'] = safe_report(lambda: eligibility_snapshot('needs_review', review['stopping_reason']))
+                publish_eligibility(result['eligibility_summary'])
                 result['work_summary'] = publish_work('needs_review')
                 return result
             phase = 'final_refit'
+            selected_index = index
+            if sampling.get('final_refit', {}).get('policy') == 'selected_candidate_seed':
+                stage_seeds = searches[selection['source_stage']].checkpoint_summary_.get('candidate_sampling_seeds')
+                if stage_seeds is not None:
+                    sampling['final_refit']['seed'] = stage_seeds[rows[index]['stage_index']]
             write_json_atomic(run_dir / 'status.json', {'state': 'running', 'phase': phase}, replace=True)
             refit_work.update(state='running', attempted=True)
             started = perf_counter()
@@ -1189,8 +1332,10 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             # Commit the authoritative completion receipt before public mirrors.
             # A verified completed resume never fits or scores the test set again.
             completion_work = safe_work_snapshot('completed', snapshot_point='before_completion_receipt')
+            eligibility = safe_report(lambda: eligibility_snapshot('completed', review['stopping_reason']))
             checkpoint.write_artifact('completed', {
                 'completion_work_summary': completion_work,
+                'eligibility_summary': eligibility,
                 'completed': completed, 'review': review, 'selection': selection,
                 'refit': refit, 'cv_results': results, 'policy_state': policy_state,
                 'stages': stages, **ratio_payload, **confirmation_payload})
@@ -1199,8 +1344,10 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             write_json_atomic(run_dir / 'status.json', {'state': 'completed', 'phase': phase,
                                                        'stopping_reason': review['stopping_reason']}, replace=True)
             historical_work = completion_work
+            publish_eligibility(eligibility)
             result.update(model=model, completed=completed, refit=refit,
-                          completion_work_summary=completion_work, work_summary=publish_work('completed'))
+                          eligibility_summary=eligibility, completion_work_summary=completion_work,
+                          work_summary=publish_work('completed'))
             return result
     # Acquire exclusive ownership and verify identity before changing run/status
     # files. A mismatch or another live coordinator leaves their state untouched.
@@ -1230,12 +1377,16 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             write_json_atomic(run_dir / 'status.json', {
                 'state': 'completed', 'phase': 'held_out_scoring',
                 'stopping_reason': saved['review']['stopping_reason']}, replace=True)
+            if 'eligibility_summary' in saved:
+                publish_eligibility(saved['eligibility_summary'])
             return {**saved, 'model': None, 'run_dir': run_dir, 'resumed_completed': True,
                     'work_summary': publish_work('completed_replay'),
                     'selected_search': None, 'coarse_search': None, 'last_search': None}
         assert_normal_final_allowed(checkpoint)
+        sampling = safe_report(lambda: _sampling_protocol(checkpoint, grid, seed_parameter,
+                                                          cv_seeds, refit_seed, explicit_refit_seed))
         write_json_atomic(run_dir / 'run.json', {
-            **metadata, 'checkpoint_identity_sha256': checkpoint.identity_sha256}, replace=resume)
+            **metadata, 'sampling': sampling, 'checkpoint_identity_sha256': checkpoint.identity_sha256}, replace=resume)
         try:
             return execute()
         except (KeyboardInterrupt, SystemExit) as error:
@@ -1245,11 +1396,14 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                 'recovery': 'Resume with the same settings and output directory; completed folds are retained.'},
                 replace=True)
             publish_work('interrupted', message_errors=BaseException)
+            publish_failure_eligibility('interrupted', 'interrupted')
             raise
         except Exception as error:
             record_failure(failure_dir, error, phase=phase, estimator=pipeline,
                            training_data=identity['training'])
+            failure = exception_details(error)
             write_failure_json(run_dir / 'status.json', {'state': 'failed', 'phase': phase,
-                                                        'failure': exception_details(error)}, replace=True)
+                'failure': failure, 'stopping_reason': failure['category']}, replace=True)
             publish_work('failed', message_errors=BaseException)
+            publish_failure_eligibility('failed', failure['category'])
             raise

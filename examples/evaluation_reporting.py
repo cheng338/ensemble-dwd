@@ -6,7 +6,6 @@ describe observed learner records, not a replacement for measured pipeline time.
 from collections import Counter
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
-from decimal import Decimal
 from itertools import chain, repeat
 import json
 import math
@@ -17,11 +16,57 @@ from sys import modules
 import numpy as np
 from joblib import hash as parameter_hash
 
-from dwd._validation import (_PLAIN_REAL_TYPES, _SelectedTemporalObservations, _comparison_labels, _custom_comparison_types,
-                             _is_boxed_nat, _is_temporal_nat, _label_source_and_target, _numeric_abc_instance,
-                             _original_label_vector, _pandas_target_array, _python_label, _sparse_text_fill,
-                             _temporal_label_key, _unbox_numeric_array, exact_label_matches, exact_sparse_uint64_target)
+from dwd.label_reporting import (
+    comparison_witnesses, exact_label_matches, exact_numeric_operands, is_numeric_label,
+    reporting_label_views, temporal_class_key,
+)
+from dwd.labels import comparison_labels, prepare_classification_target
 from ensemble_dwd._validation import _class_mask, _label_value
+
+
+def aggregate_eligibility(summaries):
+    """Add completed stages whose candidate sets are disjoint and share a protocol."""
+    causes = {'ineligible_subset': 0, 'ineligible_selection': 0}
+    result = {'schema': 1,
+              'candidates': {'evaluated': 0, 'fully_eligible': 0, 'excluded': 0,
+                             'by_cause': causes.copy()},
+              'evaluations': {'committed': 0, 'eligible': 0, 'ineligible': 0,
+                              'by_cause': causes.copy()}}
+    for summary in summaries:
+        if summary['schema'] != result['schema']:
+            raise ValueError('Unsupported eligibility summary schema')
+        for group in ('candidates', 'evaluations'):
+            counts = result[group]
+            for key in counts:
+                if key == 'by_cause':
+                    for cause in causes:
+                        counts[key][cause] += summary[group][key][cause]
+                else:
+                    counts[key] += summary[group][key]
+    return result
+
+
+def summarize_eligibility(records, *, candidate_count, seed_count):
+    """Count logical outcomes of a completed search from its validated fold records.
+
+    Expanded rows are candidate-major, then seed-major. Every candidate/seed/fold
+    has one record even when its score came from an equivalent fit or a replay.
+    A failed OvO pair supplies the cause of that evaluation.
+    """
+    result = aggregate_eligibility(())
+    candidates, evaluations = result['candidates'], result['evaluations']
+    affected = {cause: set() for cause in evaluations['by_cause']}
+    for (seed_row, _fold), (record, _replayed) in records.items():
+        if record['state'] == 'ineligible':
+            cause = record['failure']['category']
+            evaluations['by_cause'][cause] += 1
+            affected[cause].add(seed_row // seed_count)
+    excluded = len(set().union(*affected.values()))
+    candidates.update(evaluated=candidate_count, fully_eligible=candidate_count - excluded,
+                      excluded=excluded, by_cause={cause: len(indices) for cause, indices in affected.items()})
+    ineligible = sum(evaluations['by_cause'].values())
+    evaluations.update(committed=len(records), eligible=len(records) - ineligible, ineligible=ineligible)
+    return result
 
 
 def pipeline_terminal(estimator):
@@ -50,6 +95,29 @@ def ensemble_parameter_path(estimator):
     return terminal, path, None
 
 
+def sampling_seed_value(seed):
+    """Describe the supplied seed, identifying a RandomState by its current state."""
+    from search_support import json_safe
+
+    if isinstance(seed, np.random.RandomState):
+        return {'type': 'numpy.random.RandomState', 'state_hash': parameter_hash(seed.get_state())}
+    return json_safe(seed)
+
+
+def ensemble_sampling_seed(estimator, *, stopping_profile=None):
+    """Read the configured binary ensemble's seed through pipeline and OvO wrappers."""
+    from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM
+
+    binary, _, _ = ensemble_parameter_path(estimator)
+    if type(binary) not in (EnsembleKernelDWD, EnsembleKernelSVM):
+        return None
+    if binary.random_state is None:
+        return {'type': 'fresh_private_draw_per_fit'}
+    if stopping_profile is not None and 'seed' in stopping_profile:
+        return stopping_profile['seed']
+    return sampling_seed_value(binary.random_state)
+
+
 def dwd_stopping_profile(estimator, *, seeds=None, seed_parameter=None):
     """Effective controls for an ensemble DWD fit, including its OvO wrapper."""
     from ensemble_dwd import EnsembleKernelDWD
@@ -64,10 +132,7 @@ def dwd_stopping_profile(estimator, *, seeds=None, seed_parameter=None):
         profile.update(cv_seeds=list(seeds), seed_parameter=seed_parameter)
     if (seeds is None or not isinstance(seed_parameter, str)
             or seed_parameter.split('__') != [*seed_path, 'random_state']):
-        seed = binary.random_state
-        if isinstance(seed, np.random.RandomState):
-            seed = {'type': 'numpy.random.RandomState', 'state_hash': parameter_hash(seed.get_state())}
-        profile['seed'] = seed
+        profile['seed'] = sampling_seed_value(binary.random_state)
     return json_safe(profile)
 
 
@@ -174,27 +239,13 @@ def refit_stationarity(model, diagnostics):
 def _report_input(value):
     if type(value) is np.ndarray:
         if value.dtype.kind != 'O':
-            return value, value, None
+            return value, value.ravel, None
         if value.ndim == 1 and value.size and isinstance(value[0], (str, bytes)):
             families = _label_families(value)
             if families <= {'bytes', 'text'}:
-                return value, value, families
-    source, target = _label_source_and_target(value, 'score')
-    if isinstance(target, _SelectedTemporalObservations) and source is not target:
-        # Scoring can replace boxed times with native ticks, even when no
-        # shared unit exists and the result still has object dtype.
-        pd = modules.get('pandas')
-        storage = _pandas_target_array(source)
-        categorical = pd is not None and isinstance(storage, pd.Categorical)
-        levels = storage.categories._values if categorical else storage
-        if storage is None or isinstance(levels, pd.arrays.SparseArray) and levels.dtype.subtype.kind == 'O':
-            # A custom projection has already supplied its selected source.
-            # Ordinary sparse categories supply only their occupied levels.
-            rows = _original_label_vector(source)
-            if categorical:
-                rows[storage._codes == -1] = pd.NaT
-            target = rows.reshape(target.shape)
-    return source, np.asarray(target), None
+                return value, value.ravel, families
+    target, original_rows = reporting_label_views(value)
+    return target, original_rows, None
 
 
 def _label_families(values):
@@ -230,7 +281,7 @@ def _label_families(values):
         elif isinstance(value, (date, timedelta, np.datetime64, np.timedelta64)):
             # Keep a temporal subclass's public equality and ordering.
             families.add('custom time')
-        elif isinstance(value, (np.bool_, Decimal)) or _numeric_abc_instance(value, Real):
+        elif is_numeric_label(value):
             families.add('number')
         else:
             families.add('other')
@@ -239,20 +290,13 @@ def _label_families(values):
 
 def _mixed_report_classes(actual, predicted, *, compare=exact_label_matches, identify=None):
     """Group unlike label families by scalar equality, in first-observed order."""
-    values = list(map(_unbox_numeric_array, [*actual, *predicted]))
+    values, identify = comparison_witnesses([*actual, *predicted], identify=identify)
     codes = np.full(len(values), -1, dtype=np.intp)
     labels, witnesses = [], []
-    custom = _custom_comparison_types(values, ()) if identify is None else ()
-    text_cache = {}
     conflict = 'Mixed labels compare inconsistently and do not define disjoint report classes.'
     for i, value in enumerate(values):
         group = codes[i]
-        kind = id(type(value))
-        # Active comparators may distinguish values of the same scalar type.
-        if identify is None:
-            witness = id(value) if kind in custom and not _sparse_text_fill(value, 'score', text_cache) else kind
-        else:
-            witness = identify(value)
+        witness = identify(value)
         if group >= 0 and witness in witnesses[group]:
             continue
         # In particular a bytes subclass can equal a NumPy integer but differ
@@ -291,7 +335,7 @@ def _temporal_report_classes(actual, predicted, families):
         representatives = {}
         keys = []
         for value in chain(actual, predicted):
-            key = None if _is_temporal_nat(value, pd) else _temporal_label_key(value, pd)
+            key = temporal_class_key(value)
             keys.append(key)
             representatives.setdefault(key, value)
         ordered = sorted(key for key in representatives if key is not None)
@@ -305,23 +349,18 @@ def _temporal_report_classes(actual, predicted, families):
     else:
         labels, codes, missing_class, display_families = _object_temporal_classes(actual, predicted, families, pd)
     if families == {'native time'}:
-        missing_class = len(labels) - 1 if _is_temporal_nat(labels[-1], pd) else None
+        missing_class = len(labels) - 1 if np.isnat(labels[-1]) else None
     displayed = _temporal_report_labels(labels, display_families, missing_class)
     return displayed, codes[:len(actual)], codes[len(actual):], missing_class
-
-
-def _report_time_key(value, pd):
-    # A Python date denotes a civil day when compared to a native instant.
-    return _temporal_label_key(np.datetime64(value, 'D') if type(value) is date else value, pd)
 
 
 def _object_temporal_classes(actual, predicted, families, pd):
     left, right = list(actual), list(predicted)
     rows = left + right
     first = rows[0]
-    if families == {'Python time'} and not _is_temporal_nat(first, pd) and all(
-            type(v) is type(first) and getattr(v, 'tzinfo', None) is getattr(first, 'tzinfo', None)
-            and not _is_temporal_nat(v, pd) for v in rows):
+    nat_type = type(pd.NaT) if pd is not None else None
+    if families == {'Python time'} and type(first) is not nat_type and all(
+            type(v) is type(first) and getattr(v, 'tzinfo', None) is getattr(first, 'tzinfo', None) for v in rows):
         # One concrete scalar type and timezone has a common equality/hash
         # contract. Python and pandas can disagree within a repeated hour.
         labels = sorted(dict.fromkeys(rows))
@@ -330,23 +369,16 @@ def _object_temporal_classes(actual, predicted, families, pd):
         return labels, codes, None, families
     # Dates denote civil days when meeting a native instant. Python's own
     # date/datetime equality still distinguishes the two Python types.
-    plain = {id(date), id(datetime), id(timedelta), id(np.datetime64), id(np.timedelta64)}
-    if pd is not None:
-        plain.update((id(pd.Timestamp), id(pd.Timedelta), id(type(pd.NaT))))
     domains = set()
     keys = {}
     for value in rows:
         if id(value) in keys:
             continue
-        if _is_temporal_nat(value, pd):
-            # A custom scalar can define a reflexive class of its own even
-            # with NaT storage. Nonreflexive NaTs all share the missing class.
-            if _is_boxed_nat(value, pd):
-                keys[id(value)] = None
-        elif id(type(value)) in plain:
-            key = _report_time_key(value, pd)
+        key = temporal_class_key(value)
+        if key is not NotImplemented:
             keys[id(value)] = key
-            domains.add(key[0])
+            if key is not None:
+                domains.add(key[0])
     if len(domains) > 1:
         raise ValueError('Temporal observations and predictions have incompatible units.')
 
@@ -456,8 +488,8 @@ def classification_report(actual, predicted):
     """
     same_input = actual is predicted
     actual_input = _report_input(actual)
-    actual_source, actual, actual_families = actual_input
-    predicted_source, predicted, predicted_families = actual_input if same_input else _report_input(predicted)
+    actual, actual_rows, actual_families = actual_input
+    predicted, predicted_rows, predicted_families = actual_input if same_input else _report_input(predicted)
     if actual.ndim != 1 or actual.shape != predicted.shape or not actual.size:
         raise ValueError('Classification reporting requires equal nonempty 1D labels.')
     families = (actual_families or _label_families(actual)) | (predicted_families or _label_families(predicted))
@@ -469,8 +501,8 @@ def classification_report(actual, predicted):
         labels, actual, predicted, missing_class = _temporal_report_classes(actual, predicted, families)
         class_operands = np.arange(len(labels))
     elif len(families) > 1 and families <= {'text', 'bytes', 'number'}:
-        truth = _original_label_vector(actual_source)
-        guesses = truth if same_input else _original_label_vector(predicted_source)
+        truth = actual_rows()
+        guesses = truth if same_input else predicted_rows()
         labels, actual, predicted = _mixed_report_classes(truth, guesses)
         class_operands = np.arange(len(labels))
     else:
@@ -499,20 +531,18 @@ def classification_report(actual, predicted):
 
 
 def _ordered_report_classes(actual, predicted):
-    actual, predicted = _comparison_labels(actual), _comparison_labels(predicted)
+    actual, predicted = comparison_labels(actual), comparison_labels(predicted)
     dtype = np.result_type(actual.dtype, predicted.dtype)
     if dtype.kind == 'f' and any(v.dtype.kind in 'iu' and
             np.iinfo(v.dtype).bits > np.finfo(dtype).nmant + 1 for v in (actual, predicted)):
         # The common float cannot represent every integer in the source dtype.
         dtype = object
     joined = np.concatenate((actual, predicted), dtype=dtype)
-    if (joined.dtype.kind == 'O' and actual.dtype.kind in 'biufO' and predicted.dtype.kind in 'biufO'
-            and all(id(type(v)) in _PLAIN_REAL_TYPES for v in joined)):
-        # Even inside an object array, NumPy scalars can compare after float
-        # promotion. Use exact numeric operands for both the union and counts.
-        # Leave custom comparison operands intact.
-        joined = np.fromiter(map(_python_label, joined), dtype=object, count=len(joined))
-        actual, predicted = joined[:len(actual)], joined[len(actual):]
+    if joined.dtype.kind == 'O' and actual.dtype.kind in 'biufO' and predicted.dtype.kind in 'biufO':
+        exact = exact_numeric_operands(joined)
+        if exact is not None:
+            joined = exact
+            actual, predicted = joined[:len(actual)], joined[len(actual):]
     return np.unique(joined), actual, predicted
 
 
@@ -525,7 +555,7 @@ def selection_composition(diagnostics, y):
     the complete recorded selected counts agree with the recorded set size.
     """
     facts = diagnostics if isinstance(diagnostics, Mapping) else {}
-    labels = _comparison_labels(np.asarray(exact_sparse_uint64_target(y)))
+    labels = comparison_labels(np.asarray(prepare_classification_target(y)))
     if labels.ndim != 1 or not labels.size:
         return {'available': False, 'reason': 'training labels unavailable'}
     if 'pairwise_estimators' in facts:

@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence, Set
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
+from inspect import getattr_static
 import json
 from numbers import Integral
 import os
@@ -17,7 +18,8 @@ from sklearn.base import BaseEstimator, MetaEstimatorMixin
 from sklearn.feature_selection import SelectFromModel
 from sklearn.pipeline import Pipeline
 from threadpoolctl import threadpool_limits
-from ensemble_dwd import OvOClassifier
+from dwd.gen_kern_dwd import KernGDWD, KernGDWDCV
+from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
 
 
 def validate_final_native_threads(value, estimator=None):
@@ -214,6 +216,14 @@ def configure_final_model(model, *, accepted_cap=None, source_may_share=False):
             return _unavailable_model_timing(path, 'has unverified worker behavior for its nested estimators.')
         nodes[path] = component
         options = {name: 1 for name in shallow if name in ('n_jobs', 'base_jobs')}
+        family = next((cls for cls in (OvOClassifier, EnsembleKernelDWD, KernGDWD, KernGDWDCV)
+                       if isinstance(component, cls)), None)
+        if family is not None:
+            if ('prediction_jobs' not in shallow or kind is not family and any(
+                    getattr_static(component, name, None) is not getattr_static(family, name, None)
+                    for name in ('fit', 'predict', 'decision_function', 'set_params'))):
+                return _unavailable_model_timing(path, 'has unverified prediction worker controls.')
+            options['prediction_jobs'] = 1
         if options:
             updates.append((path, component, options))
         pending.extend((path + (name,), child) for name, child in reversed(children))

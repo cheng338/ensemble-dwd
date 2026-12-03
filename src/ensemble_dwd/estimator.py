@@ -5,22 +5,22 @@ from fractions import Fraction
 from inspect import Parameter, signature
 from numbers import Integral, Real
 from os import PathLike
+from types import FunctionType, MethodType
 
 import numpy as np
 from sklearn.base import BaseEstimator
-from dwd._validation import (
-    ExactLabelClassifierMixin, _comparison_labels, _discrete_training_labels, _validate_prepared_X_y,
-    exact_sparse_uint64_target,
-)
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted, validate_data
 
+from dwd.diagnostics import compact_solver_diagnostics_v1 as _compact_solver_diagnostics
 from dwd.gen_kern_dwd import KernGDWD
+from dwd.labels import ExactLabelClassifierMixin, comparison_labels
+from dwd.prediction import single_worker_prediction
 
 from ._cache import _CacheIdentityError, _cached_base_stage, _runtime_provenance, _RuntimeVerifier
 from ._failure_context import attach_failure_context, failure_context_scope, uses_implementation
 from .profiling import _profiled, _record_cache_result, _stage
-from ._validation import _label_value, _reject_complex, _same_classes
+from ._validation import _label_value, _plain_kernel_options, _reject_complex, _same_classes, _validate_training_data
 
 
 class IneligibleSelectionError(ValueError):
@@ -32,11 +32,33 @@ class IneligibleSubsetError(IneligibleSelectionError):
 
 
 _SAMPLING_SCHEME = "disjoint-uniform-permutation-v1"
+_PREDICTION_JOBS_DEFAULT = object()
+
+
+def _dwd_worker_override(method):
+    """Recognize an implementation that accepts both keywords at Python call binding."""
+    if type(method) is FunctionType:
+        code = method.__code__
+        keywords = code.co_varnames[code.co_posonlyargcount:code.co_argcount + code.co_kwonlyargcount]
+        if "prediction_jobs" in keywords and "prediction_batch_size" in keywords:
+            return method
+    return None
+
+
+_DWD_DECISION_FUNCTION = _dwd_worker_override(KernGDWD.decision_function)
 
 
 def _positive_integer(value, name):
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < 1:
         raise ValueError(f"{name} must be a positive integer.")
+    return int(value)
+
+
+def _binary_prediction_jobs(value):
+    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral)
+            or (isinstance(value, np.integer) and value.dtype.kind not in "iu")
+            or value not in (1, 2)):
+        raise ValueError("prediction_jobs must be the integer 1 or 2.")
     return int(value)
 
 
@@ -121,32 +143,37 @@ def _binary_scores(model, X, **prediction_options):
     return scores
 
 
-def _prediction_scores(model, X, batch_size):
-    """Use a per-call child override, or bound calls to an older estimator."""
+def _prediction_scores(model, X, batch_size, jobs=1):
+    """Override stock DWD per call and retain custom batch interfaces."""
+    decision = model.decision_function
+    if (type(model) is KernGDWD and type(decision) is MethodType
+            and decision.__func__ is _DWD_DECISION_FUNCTION):
+        return _binary_scores(model, X, prediction_batch_size=batch_size, prediction_jobs=jobs)
     try:
-        option = signature(model.decision_function).parameters.get("prediction_batch_size")
+        option = signature(decision).parameters.get("prediction_batch_size")
     except (TypeError, ValueError):
         option = None
-    if option is not None and option.kind in (
-            Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
-        return _binary_scores(model, X, prediction_batch_size=batch_size)
-    # Older dependencies and custom estimators have no override. Keep their
-    # state intact; they may retain a tighter internal bound than this wrapper.
-    if batch_size is None or batch_size >= len(X):
-        return _binary_scores(model, X)
-    scores = np.empty(len(X), dtype=np.float64)
-    for start in range(0, len(X), batch_size):
-        stop = min(start + batch_size, len(X))
-        scores[start:stop] = _binary_scores(model, X[start:stop])
-    return scores
+    with single_worker_prediction():
+        if option is not None and option.kind in (
+                Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
+            return _binary_scores(model, X, prediction_batch_size=batch_size)
+        # A custom child may retain a tighter batch limit internally.
+        if batch_size is None or batch_size >= len(X):
+            return _binary_scores(model, X)
+        scores = np.empty(len(X), dtype=np.float64)
+        starts = range(0, len(X), batch_size)
+        for start in starts:
+            stop = min(start + starts.step, len(X))
+            scores[start:stop] = _binary_scores(model, X[start:stop])
+        return scores
 
 
 def _overflow_safe_consensus(models, X, batch_size):
     """Recover a finite mean when an intermediate float64 sum overflowed."""
     result = np.empty(len(X), dtype=np.float64)
-    size = min(batch_size or 256, 256)
-    for start in range(0, len(X), size):
-        stop = min(start + size, len(X))
+    starts = range(0, len(X), min(batch_size or 256, 256))
+    for start in starts:
+        stop = min(start + starts.step, len(X))
         scores = [_binary_scores(model, X[start:stop]) for model in models]
         for offset, values in enumerate(zip(*scores)):
             result[start + offset] = float(
@@ -165,91 +192,17 @@ def _contains_callable(value):
     return False
 
 
-_TIMING_FIELDS = ("setup_seconds", "optimization_seconds", "total_seconds")
-_SOLVER_DIAGNOSTIC_FIELDS = (
-    *_TIMING_FIELDS, "requested_backend", "initial_backend", "effective_backend",
-    "auto_fallback", "fallback_reason", "prediction_precision",
-    "score_reconstruction_max_error", "objective_reconstruction_error",
-    "optimality_criterion", "optimality_tolerance", "coefficient_representation",
-    "returned_state_uses_certified_columns", "residual_check_order",
-    "requested_residual_check_order", "initial_residual_check_order",
-    "requested_linear_action", "linear_action", "initial_linear_action",
-    "requested_acceleration", "acceleration",
-    ("linear_system_diagnostics", (
-        "linear_system", "factor_representation", "linear_solves", "linear_recoveries",
-        "requested_linear_action", "effective_linear_action", "inverse_ever_built",
-        "inverse_matrix_bytes", "inverse_build_attempts", "inverse_build_seconds",
-        "inverse_build_failure", "inverse_candidate_calls",
-        "refinement_steps", "max_linear_residual", "max_constraint_residual",
-        "max_estimated_rkhs_solve_error", "added_objective_regularization",
-        "positive_eigenvalues_discarded", "residual_checks_are_interval_certificates",
-        "native_refinement_trials", "native_refinement_discarded",
-        "native_refinement_acceptances", "native_refinement_seconds",
-        "compensated_residual_checks", "compensated_residual_seconds",
-        "native_residual_checks", "native_residual_seconds",
-        "adaptive_residual_probes", "adaptive_residual_probe_errors",
-        "last_adaptive_residual_probe_error", "adaptive_residual_probe_seconds",
-        "adaptive_residual_probe_invalidations", "adaptive_residual_probe_acceptances",
-        "adaptive_native_trials_skipped", "adaptive_residual_probe_fallbacks",
-        "adaptive_residual_probe_reuses", "adaptive_residual_history_resets")),
-    ("dual_certificate", (
-        "feasibility", "slope_quantum", "dual_quadratic_method", "fallback_reason",
-        "dual_objective_lower_bound", "dual_objective_is_lower_bound",
-        "kernel_assumption", "primal_objective_and_gap_are_estimates",
-        "arithmetic_assumptions")),
-    ("mm_function_recovery", (
-        "attempted", "accepted_actions", "native_small_spectral_actions",
-        "rounded_exact_actions", "reduced_coefficient_gauge_checked",
-        "true_mm_function_checked", "kernel_approximation_used",
-        "positive_directions_discarded", "certificate_status", "exact_recovery",
-        "initial_numerical_failure", "total_seconds",
-        ("resource_caps", ("max_entries", "max_rank", "max_bits", "max_operations")),
-        ("certificate", ("certified", "rank", "n", "seconds", "max_entries",
-                         "max_rank", "max_bits", "max_operations")),
-        ("preparation", ("status", "n", "rank", "delta", "gauge",
-                         "positive_directions_discarded", "original_kernel_unchanged",
-                         "preparation_seconds", "budget_scope")),
-        ("last_action", ("status", "accepted_candidate", "absolute_offset_checked",
-                         "exact_Kalpha_scores_rounded", "reduced_A_gauge_checked",
-                         "true_MM_function_checked", "rkhs_norm_squared")))),
-    ("spectral_restart", (
-        "attempts", "restarts", "discarded_completed_updates", "failed_attempted_iteration",
-        "successful_updates", "total_completed_updates", "total_attempted_updates",
-        "max_iter_per_attempt", "initialization_reused", "original_kernel_reused",
-        "history_scope",
-        ("successful_attempt_timing", _TIMING_FIELDS),
-        ("failed_attempt", ("completed_iterations", "failed_iteration", "setup_seconds",
-                            "optimization_seconds", "elapsed_seconds", "failed_backend",
-                            "mm_function_recovery_attempted",
-                            "mm_function_recovery_accepted_actions",
-                            "mm_function_certificate_status",
-                            ("acceleration_counts", (
-                                "acceleration_restarts", "acceleration_numerical_restarts",
-                                "acceleration_proposals", "acceleration_accepted_updates")))))),
-)
-
-
-def _compact_diagnostic_fields(source, fields):
-    """Copy an explicit, bounded scalar summary; absent/omitted facts stay unknown."""
+def _compact_diagnostic_scalars(items):
+    """Keep bounded scalar values from fitted attributes and attempt counts."""
     result = {}
-    if not isinstance(source, dict):
-        return result
-    for field in fields:
-        if isinstance(field, tuple):
-            name, children = field
-            value = _compact_diagnostic_fields(source.get(name), children)
-            if value:
-                result[name] = value
-        elif field in source:
-            value = source[field]
-            if isinstance(value, np.generic):
-                value = value.item()
-            # No arrays, histories or custom objects survive lean storage.
-            # Long text is omitted, not clipped into a misleading partial fact.
-            if value is None or type(value) in (bool, int, float):
-                result[field] = value
-            elif type(value) is str and len(value) <= 1024:
-                result[field] = value
+    for field, value in items:
+        if issubclass(type(value), np.generic):
+            value = value.item()
+        kind = type(value)
+        if value is None or kind is bool or kind is int or kind is float:
+            result[field] = value
+        elif kind is str and len(value) <= 1024:
+            result[field] = value
     return result
 
 
@@ -261,222 +214,164 @@ def _base_diagnostics(model):
              "dual_gap_", "dual_equality_residual_", "exact_recovery_",
              "final_objective_", "total_iterations_", "stationarity_residual_",
              "stationarity_checked_", "C_conversion_finite_", "prediction_precision_")
-    values = {name[:-1]: getattr(model, name) for name in names if hasattr(model, name)}
-    result = _compact_diagnostic_fields(values, tuple(name[:-1] for name in names))
+    values = ((name[:-1], getattr(model, name)) for name in names if hasattr(model, name))
+    result = _compact_diagnostic_scalars(values)
     attempts = getattr(model, "iterations_per_attempt_", None)
     if isinstance(attempts, np.ndarray) and attempts.ndim == 1 and attempts.size <= 16:
         attempts = attempts.tolist()
     if isinstance(attempts, (list, tuple)) and len(attempts) <= 16:
-        counts = _compact_diagnostic_fields(dict(enumerate(attempts)), tuple(range(len(attempts))))
+        counts = _compact_diagnostic_scalars(enumerate(attempts))
         if len(counts) == len(attempts):
-            result["iterations_per_attempt"] = [counts[index] for index in range(len(attempts))]
-    solver = _compact_diagnostic_fields(getattr(model, "diagnostics_", None),
-                                        _SOLVER_DIAGNOSTIC_FIELDS)
+            result["iterations_per_attempt"] = list(counts.values())
+    solver = _compact_solver_diagnostics(getattr(model, "diagnostics_", None))
     if solver:
         result["solver_diagnostics"] = solver
     return result
 
 
-class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
-    """Fit Chang Cheng's binary ensemble kernel DWD procedure.
+def _final_solver_policies(model):
+    """Read fitted controls, consulting the compact report for older learners."""
+    missing = object()
+    acceleration = getattr(model, "acceleration_", missing)
+    order = getattr(model, "residual_check_order_", missing)
+    if acceleration is missing or order is missing:
+        report = _compact_solver_diagnostics(getattr(model, "diagnostics_", None))
+        if acceleration is missing:
+            acceleration = report.get("acceleration")
+        if order is missing:
+            order = report.get("residual_check_order", "refinement_first")
+    return acceleration, order
 
-    Split one uniform random permutation into M disjoint subsets; fit optimized
-    kernel DWD to each; rank all training rows by
-    the absolute mean of their raw decision scores; fit a final optimized DWD
-    to the selected rows. Predictions come from that final model.
+
+class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
+    """Fit Chang Cheng's binary ensemble kernel DWD on dense feature rows.
+
+    Fit base learners on disjoint blocks of one uniform random permutation.
+    Score every training row with every base learner and average the signed
+    scores. Fit a fresh final classifier on the rows with the smallest
+    absolute mean scores. This final classifier predicts the labels.
 
     Parameters
     ----------
-    M : int, default=5
-        Number of base learners. A cache miss trains M plus one final model;
-        a cache hit reuses the M bases and trains a fresh final model.
-        The M subsets must fit within the available rows, and each must contain
-        both classes. Ineligible draws raise without resampling.
+    M : positive int, default=5
+        Number of disjoint base subsets. Each must contain both classes.
+        An ineligible draw raises an error without resampling.
     theta : float in (0, 1], default=0.1
-        Subset fraction. Each subset has max(2, floor(theta * n_samples)) rows.
-        M times this size must not exceed n_samples.
+        Subset fraction. For n training rows, each base receives
+        ``max(2, int(n * float(theta)))`` rows. All M subsets must fit in n rows.
     sv_selection_ratio : float in (0, 1], default=0.3
-        Retain floor(sv_selection_ratio * n_samples) rows for the final fit.
-        The retained rows must contain at least two observations and both classes.
+        Retain ``int(n * float(sv_selection_ratio))`` rows for the final fit.
+        Selection must yield at least two rows and both classes.
     lambd : positive float, default=1e-6
-        Shared coefficient of the squared RKHS norm in the mean-loss objective.
-        The dissertation's lambda is twice this package parameter.
+        Weight on the squared kernel norm in every learner's mean-loss
+        objective. The dissertation's lambda is twice this value.
     q : positive float, default=1.0
-        Generalized DWD power. The dissertation method uses q=1.
+        Generalized DWD loss exponent. Cheng's method uses 1.
     kernel : str or callable, default='rbf'
-        Feature-based kernel accepted by the optimized DWD dependency.
-        Precomputed kernels are not supported by this row-sampling estimator.
+        Feature-based DWD kernel. A matrix callable receives
+        ``(X_train, X_query, **kernel_kws)`` and returns training-by-query
+        values. Precomputed Gram matrices are unsupported.
     gamma : {'scale', 'auto'} or nonnegative float, default='scale'
-        Shared kernel coefficient. 'scale' evaluates
-        1.0 / (n_features * variance) on the float64 training input, with
-        variance = X.var(), or 1 for constant data. 'auto' means
-        1 / n_features. Resolve once from the current fit's input, before
-        sampling, and pass the same numeric value to every base and final
-        learner. For RBF the kernel is exp(-gamma * squared_distance).
-        Ignored by kernels without gamma.
-    rbf_computation : {'standard', 'direct'}, default='standard'
-        DWD RBF arithmetic policy, forwarded to every base and final learner.
-        Direct requires named RBF with no extra kernel_kws beyond top-level gamma.
-        It is opt-in, may change numerical scores and retained observations,
-        and may cost more. Sampling, selection and final-refit rules are unchanged.
-    affine_computation : {'standard', 'joint'}, default='joint'
-        Decision-score arithmetic, forwarded to every base and final learner.
-        New models use joint scoring. Both policies are forwarded explicitly;
-        a dependency unable to accept the policy raises instead of silently
-        switching to another scoring method.
-        The concrete fitted policy is stored separately; changing this parameter
-        affects a later fit, not an existing predictor. A missing requested
-        parameter uses the current joint default for cloning and new fits.
-        Explicit stored choices and fitted child policies remain unchanged.
-        Joint includes the intercept in cancellation-aware summation of
-        K @ alpha + b. It can change rounded scores, selected rows and labels,
-        and can be expensive for many uncertain or exactly zero scores.
-    exact_recovery : {'standard', 'extended'}, default='standard'
-        Budget for bounded exact-rank recovery in every DWD base and final fit.
-        Extended raises the certificate rank and integer-bit limits to 32 and
-        8192, retaining the 65536-entry and 1000000-operation limits. It can
-        cover additional small difficult kernels but does not guarantee
-        convergence or make an indefinite kernel positive semidefinite.
+        Shared coefficient for named kernels that use gamma. For RBF, larger
+        gamma gives a narrower kernel. 'scale' uses ``1 / (n_features * X.var())``
+        on this fit's float64 training input. If the computed variance is zero,
+        constant input uses 1 and nonconstant input raises a rescaling error.
+        'auto' uses ``1 / n_features``. Every learner uses the value resolved
+        before sampling.
     kernel_kws : dict or None, default=None
-        Other kernel keywords, such as degree and coef0. Set gamma using the
-        top-level parameter, not this dictionary, for built-in kernels.
+        Other kernel keywords such as degree or coef0. Use top-level ``gamma``
+        for named kernels. Callables receive only their explicit keywords.
+    stopping : {'objective', 'fixed', 'optimality'}, default='objective'
+        Stop each learner on successive objective change, use its update
+        budget, or check stationarity against ``tol``.
     max_iter : positive int, default=100
-        Maximum updates for each DWD fit. Reaching this cap is not convergence.
+        Maximum updates per learner per attempt. Automatic recovery can add
+        an attempt, and L-BFGS can stop early.
     obj_tol : nonnegative float, default=1e-5
         Absolute successive-objective tolerance for objective stopping.
-    stopping : {'objective', 'fixed', 'optimality'}, default='objective'
-        Shared stopping policy. Validation stopping needs separate per-learner
-        validation provisioning and is not supported by this estimator.
     tol : positive float, default=1e-6
-        Shared optimality tolerance, forwarded to optimized DWD.
-    acceleration : {'auto', None, 'restart'}, default='auto'
-        Auto uses restart for optimized MM and no acceleration with L-BFGS.
-        Explicit None retains ordinary MM; explicit restart retains existing
-        backend restrictions. Resolution never depends on stopping or data.
+        Stationarity tolerance for the convergence flag of each returned learner.
     random_state : int, RandomState or None, default=42
-        Subset randomness. Integer seeds give repeatable subsets across CV
-        candidates. A supplied RandomState is copied; global RNG is not changed.
-    prediction_batch_size : positive int or None, default=1024
-        Kernel prediction batch size for base scoring and final predictions.
-        Changes after fitting take effect on subsequent final predictions.
-        None permits the dependency to process the whole query at once. Older
-        dependencies without per-call overrides may retain a tighter limit.
-    cache_dir : str, path-like or None, default=None
-        Optional trusted directory for sharing deterministic base fits across
-        selection ratios. Keys include training data, subsets, base parameters,
-        source and numerical runtime. None disables caching. Callable kernels,
-        custom estimator subclasses and random_state=None bypass the cache.
-    store_base_estimators : bool, default=True
-        Retain fitted base models for inspection. False stores only their
-        diagnostic arrays and consensus, reducing model and cache storage.
-    linear_action : {"factor", "inverse"}, default="factor"
-        DWD shifted-system action, forwarded to every base and final fit.
-        Inverse requires a DWD dependency advertising this option; an older
-        dependency raises ImportError rather than silently using factor.
-        Each active inverse fit adds a dense 8*n*n-byte action and setup
-        temporaries; concurrent learners multiply this additional storage.
-        The persistent cache key includes this policy, but caches fitted
-        models and consensus, never an inverse workspace. Requested/effective
-        final policies and bounded base diagnostics remain inspectable.
-
-    base_jobs : positive int, default=1
-        Concurrent base learners, bounded by M. Values above one use one native
-        numerical thread per worker, restore the caller's native limits before
-        the final fit, and preserve ordered consensus accumulation. This changes
-        scheduling and can change floating-point results. The caller must own
-        native-thread configuration throughout fit; unrelated Python threads
-        must not concurrently use or change the same numerical runtime. A main
-        Python thread caller alone does not establish that ownership. Custom
-        learner factories, callable kernels and calls from a Python worker keep
-        sequential execution. ``base_execution_`` describes the policy of
-        the fitted base result. On a cache hit it describes the producing
-        stage, not new base work; inspect it together with ``cache_hit_``.
-        When CV already runs parallel processes, account for base_jobs across
-        those processes or leave it at one to avoid nested oversubscription.
+        Controls subset sampling. Integers reproduce the draw, a RandomState
+        is copied, and None draws from a fresh private generator.
     backend : {'auto', 'spectral', 'cholesky', 'lbfgs'}, default='auto'
-        Shared optimized DWD backend for every base and final fit. 'auto'
-        retains the dependency's default choice; 'spectral' and 'cholesky'
-        select MM representations, and 'lbfgs' selects its alternative optimizer.
-        Different backends can produce different finite-budget decision scores
-        and selected rows. Backend choices have separate base-cache entries.
+        Shared optimizer. Auto uses Cholesky majorization-minimization (MM)
+        and can retry eligible RBF fits with spectral MM. Choose 'lbfgs'
+        for L-BFGS.
+    acceleration : {'auto', None, 'restart'}, default='auto'
+        Auto uses restarted MM and disables acceleration for L-BFGS.
+        None disables acceleration. Explicit 'restart' requires MM.
     residual_check_order : {'auto', 'refinement_first', 'adaptive'}, default='auto'
-        Auto forwards adaptive ordering to fresh optimized Cholesky MM fits
-        (including restart acceleration), and refinement_first to spectral or
-        L-BFGS fits. Explicit values retain their supported routes. Acceptance
-        criteria are unchanged, but finite-budget outputs need not be bitwise
-        identical. Constructor requests have separate base-cache entries.
-        requested_residual_check_order_ records this ensemble's request;
-        residual_check_order_ records its final learner's effective policy.
-        Base diagnostics separately retain each learner's forwarded request,
-        initial order and successful order, including any spectral restart.
+        Order of residual checks and refinement. Auto uses adaptive ordering
+        on fresh Cholesky MM fits and refinement first elsewhere.
+        Explicit 'adaptive' requires a Cholesky route.
+    rbf_computation : {'standard', 'direct'}, default='standard'
+        Standard repairs cancellation-sensitive RBF distances. Direct evaluates
+        all pairs by coordinate differences and can cost more. It requires the
+        named RBF kernel with no kernel options beyond top-level gamma.
+    affine_computation : {'standard', 'joint'}, default='joint'
+        Joint includes the intercept in the kernel score sum. Standard rounds
+        the kernel product first. Rounded scores can change selection. Refit
+        to change this policy.
+    exact_recovery : {'standard', 'extended'}, default='standard'
+        Budget for exact recovery on difficult MM fits. Extended permits
+        higher rank and larger integers at potentially substantial cost.
+    linear_action : {'factor', 'inverse'}, default='factor'
+        Use triangular solves or build a dense inverse action for Cholesky MM.
+        Inverse requires 'auto' or 'cholesky' and adds a square matrix and
+        setup workspace per concurrent fit.
+    base_jobs : positive int, default=1
+        Maximum concurrent base learners, bounded by M. Eligible parallel
+        fits use one native thread per worker. Budget workers across outer CV
+        jobs and give the fit exclusive use of its process's numerical runtime.
+        Unrelated threads must not use or reconfigure that runtime during fit.
+    prediction_batch_size : positive int or None, default=1024
+        Maximum query rows per kernel block in base scoring and prediction.
+        None allows the whole query. Changes apply to subsequent predictions.
+    prediction_jobs : {1, 2}, default=1
+        Final-model prediction workers. Two can score separate batches on
+        eligible dense Gaussian fits with one native thread per worker.
+    cache_dir : str, path-like or None, default=None
+        Trusted directory for reusing eligible base fits across retention
+        ratios. None disables caching. Callable kernels, custom subclasses and
+        unseeded draws bypass it. The final learner is always fitted anew.
+    store_base_estimators : bool, default=True
+        Keep fitted base models for inspection. False retains their diagnostics
+        and consensus scores.
 
     Attributes
     ----------
-    estimators_ : list or None
-        The M fitted optimized DWD base learners, or None in lean storage mode.
     final_estimator_ : KernGDWD
-        The independently fitted final classifier used for prediction.
-    base_diagnostics_ : list of dict
-        Reported stopping, backend and residual diagnostics of each original
-        base fit, including in lean storage mode and when reusing the cache.
-        A reached stopping criterion does not imply certified convergence.
-    base_execution_ : dict
-        Execution-policy summary for the fitted base result. On a cache
-        miss or when caching is disabled/bypassed, this describes the
-        newly computed base stage. On a hit, parallel worker runtimes and
-        restoration status belong to the cached producer, not this fit.
-        ``effective_jobs`` is that stage's worker limit, not a count of
-        current base fits; ``worker_runtimes`` has one entry per base task,
-        not per distinct worker. Sequential results have a synthesized
-        policy summary without captured worker-runtime records.
-        ``cache_hit_`` identifies reuse. A successful hit performs no new
-        base fits or base scoring, but still selects rows and fits a fresh
-        final learner. When ``cache_hit_`` is false, a successful fit using
-        the built-in base stage fits one learner per entry in ``subset_indices_``.
-    subset_indices_ : list of integer arrays
-        Base training positions relative to the data passed to this fit.
-    selected_indices_ : integer array
-        Final training positions, ordered by absolute consensus score. Exact
-        ties retain the current input row order.
-    training_class_counts_, selected_class_counts_ : integer arrays of shape (2,)
-        Original and selected training counts, in ``classes_`` order.
-    selection_composition_ : dict
-        Original labels, class counts and fractions for the completed selection,
-        including each class's retained fraction and the realized global ratio.
-        These observations do not impose balancing or alter row selection.
+        Fitted classifier used for prediction.
+    estimators_ : list or None
+        Base models in subset order, or None when omitted from storage.
+    subset_indices_, selected_indices_ : list of arrays, array
+        Training-row positions for base subsets and the ranked final subset.
+        Exact ranking ties retain input row order.
     consensus_scores_ : ndarray of shape (n_samples,)
-        Mean raw base decision scores on the current training data.
-    gamma_ : float or None
-        Resolved shared coefficient, or None for kernels without gamma.
-    affine_computation_ : {'standard', 'joint'}
-        Decision-score policy used by the fitted base and final learners.
-        Changing the constructor parameter takes effect on the next fit.
-    exact_recovery_ : {'standard', 'extended'}
-        Recovery budget requested for the completed ensemble fit.
-    n_iter_, converged_ : ndarray of shape (M + 1,)
-        Per-learner update counts and checked convergence flags, final model last.
-    cache_hit_ : bool
-        Whether a previously completed base stage was reused.
-    cache_key_ : str or None
-        Key of the base stage, or None when the cache was disabled or bypassed.
-    cache_status_ : str
-        'hit', 'miss', 'disabled', or the reason for bypassing the cache.
+        Mean signed base score for every training row.
+    n_iter_, converged_ : ndarrays of shape (M + 1,)
+        Update counts and stationarity flags in base order, final learner last.
+    base_diagnostics_ : list of dict
+        Stopping and solver diagnostics per base fit. For the final fit read
+        ``final_estimator_.termination_reason_``.
+    gamma_, affine_computation_, exact_recovery_ : fitted parameters
+        Numeric gamma (None for kernels without top-level gamma), fitted
+        scoring policy and requested recovery budget.
+    training_class_counts_, selected_class_counts_, selection_composition_ : arrays, dict
+        Counts in ``classes_`` order and a summary of the retained class fractions.
+    cache_hit_, cache_key_, cache_status_ : bool, str or None, str
+        Base-stage reuse flag, key and outcome.
+    base_execution_ : dict
+        Worker settings for the base stage. On a hit they describe the
+        cached producer.
 
     Notes
     -----
-    This estimator accepts exactly two classes. Use
-    ``OvOClassifier(EnsembleKernelDWD(...))`` for multiclass classification.
-    Each class pair fits its own ensemble, and only its final model votes.
-
-    Inputs are dense feature rows converted to float64. Use a StandardScaler
-    before this estimator inside a Pipeline to fit preprocessing within CV.
-    Each learner has an unregularized intercept and identical kernel, loss,
-    regularization and stopping parameters. This estimator performs no CV,
-    voting, score normalization, or silent substitution of a different model.
-    Base fits run sequentially by default. Explicit ``base_jobs`` enables
-    bounded parallel base fits when the caller owns the native runtime.
-    Budget memory and total workers across outer CV and base fitting to avoid
-    nested oversubscription.
+    For multiclass fits use ``OvOClassifier(EnsembleKernelDWD(...))``.
+    In the matching source, see ``docs/method.md`` for the estimator and its
+    diagnostics, ``docs/choosing_options.md`` for numerical and cache choices,
+    and ``docs/parallel-base-fitting.md`` for worker limits and fallbacks.
     """
 
     # Missing requested settings use current constructor defaults.
@@ -488,6 +383,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
     exact_recovery = "standard"
     base_jobs = 1
     linear_action = "factor"
+    prediction_jobs = 1
 
     def __init__(self, M=5, theta=0.1, sv_selection_ratio=0.3, lambd=1e-6,
                  q=1.0, kernel="rbf", gamma="scale", kernel_kws=None,
@@ -495,7 +391,8 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                  acceleration="auto", random_state=42, prediction_batch_size=1024,
                  cache_dir=None, store_base_estimators=True, backend="auto",
                  residual_check_order="auto", rbf_computation="standard",
-                 affine_computation="joint", exact_recovery="standard", base_jobs=1, linear_action="factor"):
+                 affine_computation="joint", exact_recovery="standard", base_jobs=1, linear_action="factor",
+                 *, prediction_jobs=1):
         self.M = M
         self.theta = theta
         self.sv_selection_ratio = sv_selection_ratio
@@ -520,6 +417,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         self.exact_recovery = exact_recovery
         self.base_jobs = base_jobs
         self.linear_action = linear_action
+        self.prediction_jobs = prediction_jobs
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -537,6 +435,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
 
     def _validate_options(self):
         _positive_integer(self.base_jobs, "base_jobs")
+        _binary_prediction_jobs(self.prediction_jobs)
         if not isinstance(self.linear_action, str) or self.linear_action not in ("factor", "inverse"):
             raise ValueError("linear_action must be factor or inverse.")
         if self.linear_action == "inverse" and self.backend not in ("auto", "cholesky"):
@@ -633,7 +532,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         if self.exact_recovery == "extended":
             numerical_options["exact_recovery"] = "extended"
         # These learners are fresh optimized Schur fits without a supplied
-        # eigenbasis. Forward a concrete value understood by the pinned DWD
+        # eigenbasis. Forward a concrete value understood by the supported DWD
         # dependency, including versions that do not yet accept auto here.
         residual_order = self.residual_check_order
         if residual_order == "auto":
@@ -658,8 +557,8 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
             raise ImportError(
                 "The installed DWD dependency could not construct a learner with "
                 "the requested numerical computation options. Check the chained "
-                "error and install the dependency pinned in this package's "
-                "metadata.") from error
+                "error and install a supported DWD wheel from the project's "
+                "release assets.") from error
 
     @_profiled("fit")
     def fit(self, X, y):
@@ -747,6 +646,8 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                 reason = "disabled"
             elif self.random_state is None:
                 reason = "bypassed: random_state=None"
+            elif not _plain_kernel_options(kernel_kws):
+                reason = "bypassed: custom kernel keyword mapping"
             elif callable(self.kernel) or _contains_callable(kernel_kws):
                 reason = "bypassed: callable kernel or keyword"
             elif type(self) is not EnsembleKernelDWD:
@@ -754,12 +655,25 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
             elif not uses_implementation(self, "_make_estimator", EnsembleKernelDWD._make_estimator):
                 reason = "bypassed: custom learner factory"
             else:
+                from ._parallel_base import eligibility, kernel_jobs
+
+                def observe():
+                    private = (self.base_jobs > 1 and
+                               eligibility(self, kernel_kws, EnsembleKernelDWD._make_estimator)[0])
+                    jobs = kernel_jobs(kernel_kws, private_base=private)
+                    if jobs is None:
+                        raise _CacheIdentityError("custom kernel joblib dispatch")
+                    # The same kernel_kws can run inline or start sklearn
+                    # threads with their own NumPy modes under another backend.
+                    return dict(_runtime_provenance(KernGDWD), kernel_jobs=jobs)
+
                 try:
-                    provenance = _runtime_provenance(KernGDWD)
+                    provenance = observe()
                 except _CacheIdentityError as error:
                     return compute(), False, None, "bypassed: " + str(error)
                 parameters = self.get_params(deep=False).copy()
-                for name in ("sv_selection_ratio", "cache_dir", "random_state", "gamma", "kernel_kws"):
+                for name in ("sv_selection_ratio", "cache_dir", "random_state", "gamma", "kernel_kws",
+                             "prediction_jobs"):
                     parameters.pop(name)
                 parameters["kernel_kws"] = kernel_kws
                 parameters["affine_computation_resolved"] = self.affine_computation
@@ -768,7 +682,6 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                     # on the main thread but preserve the caller's native
                     # runtime in a background thread. Bind the effective path
                     # before lookup, not only the requested worker count.
-                    from ._parallel_base import eligibility
                     parallel, _ = eligibility(self, kernel_kws, EnsembleKernelDWD._make_estimator)
                     parameters["base_execution_resolved"] = dict(
                         policy="ordered-native-one-v1" if parallel else "sequential-caller-native-v1",
@@ -777,7 +690,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                 key_data = dict(sampling=_SAMPLING_SCHEME,
                                 X=X, y=y, classes=classes, subsets=subsets, parameters=parameters,
                                 provenance=provenance)
-                verifier = _RuntimeVerifier(lambda: _runtime_provenance(KernGDWD), provenance)
+                verifier = _RuntimeVerifier(observe, provenance)
                 result, hit, key = _cached_base_stage(self.cache_dir, key_data, compute, verify=verifier)
                 if hit:
                     context.update(base_fit_calls_completed=0, base_score_calls_completed=0,
@@ -803,12 +716,8 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                 self._validate_options()
             context["stage"] = "input_validation"
             with _stage("input_validation"):
-                _reject_complex(X, "Features")
-                y = exact_sparse_uint64_target(y)
-                _reject_complex(y, "Labels")
-                X, y = _validate_prepared_X_y(X, y, estimator=self, accept_sparse=False, dtype=np.float64)
-                y = _discrete_training_labels(y)
-                classes, encoded = np.unique(_comparison_labels(y), return_inverse=True)
+                X, y = _validate_training_data(self, X, y)
+                classes, encoded = np.unique(comparison_labels(y), return_inverse=True)
                 if y.dtype.kind == "T":
                     classes = classes.astype(y.dtype)
                 if len(classes) < 2:
@@ -881,13 +790,10 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
             self.requested_linear_action_ = self.linear_action
             self.linear_action_ = getattr(final_model, "linear_action_", "factor")
             self.requested_acceleration_ = self.acceleration
-            self.acceleration_ = getattr(final_model, 'acceleration_',
-                getattr(final_model, 'diagnostics_', {}).get('acceleration', None))
             self.requested_residual_check_order_ = self.residual_check_order
             # This is the successful final learner's order; base histories may
             # differ after recovery and remain in base_diagnostics_.
-            self.residual_check_order_ = getattr(final_model, 'residual_check_order_',
-                getattr(final_model, 'diagnostics_', {}).get('residual_check_order', 'refinement_first'))
+            self.acceleration_, self.residual_check_order_ = _final_solver_policies(final_model)
             self.cache_hit_ = cache_hit
             self.cache_key_ = cache_key
             self.cache_status_ = cache_status
@@ -915,16 +821,35 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                 pass
             raise
 
-    def decision_function(self, X):
-        """Return final-model scores, positive for classes_[1]."""
+    def decision_function(self, X, *, prediction_jobs=_PREDICTION_JOBS_DEFAULT):
+        """Return final-model scores, positive for classes_[1].
+
+        A keyword-only prediction_jobs of 1 or 2 overrides the estimator's
+        worker limit for this call.
+        """
         check_is_fitted(self)
+        jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
+        if type(jobs) is not int or jobs != 1:
+            jobs = _binary_prediction_jobs(jobs)
         if self.prediction_batch_size is not None:
             _positive_integer(self.prediction_batch_size, "prediction_batch_size")
         _reject_complex(X, "Features")
         X = validate_data(self, X, reset=False, accept_sparse=False, dtype=np.float64)
-        return _prediction_scores(self.final_estimator_, X, self.prediction_batch_size)
+        return _prediction_scores(self.final_estimator_, X, self.prediction_batch_size, jobs)
 
-    def predict(self, X):
-        """Return original labels using the final DWD's decision boundary."""
-        scores = self.decision_function(X)
+    def predict(self, X, *, prediction_jobs=_PREDICTION_JOBS_DEFAULT):
+        """Return final-model labels with an optional per-call worker limit of 1 or 2."""
+        score = self.decision_function
+        if type(score) is not MethodType or score.__func__ is not _ENSEMBLE_DECISION_FUNCTION:
+            jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
+            _binary_prediction_jobs(jobs)
+            with single_worker_prediction():
+                scores = score(X)
+        elif prediction_jobs is _PREDICTION_JOBS_DEFAULT:
+            scores = score(X)
+        else:
+            scores = score(X, prediction_jobs=prediction_jobs)
         return self.classes_[(scores > 0).astype(int)]
+
+
+_ENSEMBLE_DECISION_FUNCTION = EnsembleKernelDWD.decision_function

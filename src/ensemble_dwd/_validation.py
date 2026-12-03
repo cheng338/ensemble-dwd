@@ -1,8 +1,32 @@
 """Validation shared by real-valued estimators and their examples."""
 
+from collections import OrderedDict, defaultdict
+
 import numpy as np
 from scipy.sparse import issparse
-from dwd._validation import _comparison_labels
+
+from dwd.labels import (
+    comparison_labels, prepare_classification_target, validate_dense_classification_data,
+)
+
+
+def _plain_kernel_options(options):
+    # Custom lookups need not describe what **options passes to the kernel.
+    kind = type(options)
+    if kind is OrderedDict:
+        # Even an exact OrderedDict can have instance overrides for get/keys.
+        if vars(options):
+            return False
+    elif kind is not dict and kind is not defaultdict:
+        return False
+    return all(type(key) is str for key in options)
+
+
+def _validate_training_data(estimator, X, y):
+    _reject_complex(X, "Features")
+    prepared_y = prepare_classification_target(y)
+    _reject_complex(prepared_y, "Labels")
+    return validate_dense_classification_data(estimator, X, prepared_y)
 
 
 def _label_value(value):
@@ -16,7 +40,7 @@ def _label_value(value):
 
 def _class_mask(y, label):
     """Compare rows to one representative in the array's label domain."""
-    y = _comparison_labels(y)
+    y = comparison_labels(y)
     if y.dtype.kind == "O":
         # A scalar text operand can be inferred as fixed-width and lose
         # its trailing NULs. Assign a single element to avoid invoking
@@ -30,7 +54,7 @@ def _class_mask(y, label):
 def _same_classes(actual, expected):
     """Check the complete ordered class names reported by a nested learner."""
     if expected.dtype.kind == "T":
-        return np.array_equal(np.asarray(actual, dtype=object), _comparison_labels(expected))
+        return np.array_equal(np.asarray(actual, dtype=object), comparison_labels(expected))
     return np.array_equal(actual, expected)
 
 

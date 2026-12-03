@@ -170,6 +170,13 @@ class CheckpointTests(unittest.TestCase):
             second = store.search(grid)
         self.assertEqual(self.fit_count(), 0)
         self.assertEqual(second.checkpoint_summary_['reused_folds'], 4)
+        expected = {'schema': 1,
+                    'candidates': {'evaluated': 2, 'fully_eligible': 1, 'excluded': 1,
+                                   'by_cause': {'ineligible_subset': 0, 'ineligible_selection': 1}},
+                    'evaluations': {'committed': 4, 'eligible': 2, 'ineligible': 2,
+                                    'by_cause': {'ineligible_subset': 0, 'ineligible_selection': 2}}}
+        self.assertEqual(result.checkpoint_summary_['eligibility'], expected)
+        self.assertEqual(second.checkpoint_summary_['eligibility'], expected)
 
     def test_raise_policy_does_not_turn_ineligible_into_result(self):
         with self.assertRaises(IneligibleSelectionError), self.session(error_policy='raise') as store:
@@ -483,13 +490,14 @@ class CheckpointTests(unittest.TestCase):
                 tasks = list(pending)
                 self.assertEqual(len(tasks), 1)
                 function, args, kwargs = tasks[0]
-                self.assertEqual(kwargs, {})
                 if function is checkpoint._execution_import_probe:
                     self.assertEqual(args, ())
+                    self.assertEqual(kwargs, {})
                     prepared.append('import')
                     return (function(*args, **kwargs) for unused in range(1))
                 self.assertIs(function, checkpoint._execution_runtime_probe)
                 self.assertEqual(len(args), 1)
+                self.assertEqual(kwargs, {'worker_config': checkpoint._capture_worker_config()})
                 prepared.append('authority')
                 return (checkpoint._stable(self.runtime) for unused in range(1))
         def dispatch(**options):
@@ -637,7 +645,8 @@ class CheckpointTests(unittest.TestCase):
                 patch.dict(sys.modules, {'fake_runtime': module}), \
                 patch.object(checkpoint.importlib, 'import_module', side_effect=import_module), \
                 patch.object(checkpoint.importlib.metadata, 'distribution', return_value=distribution) as distributions, \
-                patch.object(cache_identity, '_package_identity', return_value={'test_native': 'fixed'}) as native, \
+                patch.object(cache_identity, '_residual_observation', return_value=(None, False, ())), \
+                patch.object(cache_identity, '_package_identity', return_value=({'test_native': 'fixed'}, (None, False, ()))) as native, \
                 patch.object(checkpoint, 'ThreadpoolController', return_value=controller) as controllers, \
                 patch.object(checkpoint.np, 'dot', return_value=None), \
                 patch.object(Path, 'open', autospec=True, side_effect=real_open) as opens:

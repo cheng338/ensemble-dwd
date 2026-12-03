@@ -114,8 +114,11 @@ def test_conic_selector_retains_cv_and_applies_final_timing_policy(
     runtime = refit['native_runtime']
     assert runtime['estimator_workers'] == runtime['requested_native_threads'] == 1
     workers = runtime['worker_parameters']
-    assert workers['ensemble__base_jobs'] == 1
-    assert list(workers.values()) == [1, 1]
+    assert workers == {
+        'ensemble__base_jobs': 1,
+        'ensemble__prediction_jobs': 1,
+        '["prep_","worker_","estimator","n_jobs"]': 1,
+    }
     durations = [refit['wall_seconds'], refit['pipeline_fit_seconds'],
                  refit['fit_management_seconds'], completed['fit_seconds' if recovery else 'refit_seconds']]
     if qualifies:
@@ -249,7 +252,8 @@ def test_selected_passthrough_replaces_frozen_scaler_and_restores_timing(
     cv_predictions = [(len(val), 2) for _, val in workflow.folds] * n_candidates
     assert fits == cv_fits + [(len(workflow.y), 1)]
     assert predictions == cv_predictions + [(len(workflow.test_y), 1)]
-    assert refit['native_runtime']['worker_parameters'] == {'ensemble__base_jobs': 1}
+    assert refit['native_runtime']['worker_parameters'] == {
+        'ensemble__base_jobs': 1, 'ensemble__prediction_jobs': 1}
     assert completed['final_native_threads'] == 1 and completed['held_out_accuracy'] == 1.
     assert refit['wall_seconds'] >= completed['pipeline_fit_seconds'] > 0
     assert completed['held_out_prediction_seconds'] >= 0

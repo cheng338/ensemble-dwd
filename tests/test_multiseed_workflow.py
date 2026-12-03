@@ -238,7 +238,12 @@ class MultiSeedWorkflowTests(unittest.TestCase):
         self.assertEqual(result['model'].named_steps['ensemble'].random_state, 42)
 
     def test_interruption_resumes_only_missing_fold_seed_transactions(self):
-        folder = new_run_directory(self.root / 'interrupt')
+        for first, resumed_seed in ((None, 42), (42, None)):
+            with self.subTest(first=first, resumed_seed=resumed_seed):
+                self.check_interrupted_resume(first, resumed_seed)
+
+    def check_interrupted_resume(self, first, resumed_seed):
+        folder = new_run_directory(self.root / f'interrupt-{first}')
         original = cv_checkpoint._fit_fold
         attempts = 0
 
@@ -249,20 +254,32 @@ class MultiSeedWorkflowTests(unittest.TestCase):
                 raise KeyboardInterrupt('controlled fold-seed interruption')
             return original(*args, **kwargs)
 
+        report_path = folder / 'eligibility-summary.json'
+
+        def reported_refit():
+            return json.loads(report_path.read_text(encoding='utf-8'))['sampling']['final_refit']
+
+        policies = {None: {'policy': 'original_estimator_seed', 'seed': 42},
+                    42: {'policy': 'explicit_refit_seed', 'seed': 42}}
         with patch.object(cv_checkpoint, '_fit_fold', interrupt_third), self.assertRaises(KeyboardInterrupt):
-            self.execute(folder, reuse=False)
+            self.execute(folder, reuse=False, refit_seed=first)
+        self.assertEqual(reported_refit(), policies[first])
         complete = {path.name: path.read_bytes() for path in (folder / 'cv-checkpoints/folds').glob('*.json')}
         self.assertEqual(len(complete), 2)
         with patch.object(cv_checkpoint, '_fit_fold', wraps=original) as remaining:
-            result = self.execute(folder, resume=True, reuse=False)
+            result = self.execute(folder, resume=True, reuse=False, refit_seed=resumed_seed)
+        self.assertEqual(reported_refit(), policies[resumed_seed])
+        self.assertEqual(result['model'].named_steps['ensemble'].random_state, 42)
         self.assertEqual(remaining.call_count, 6)
         self.assertEqual(result['coarse_search'].checkpoint_summary_['reused_folds'], 2)
         for name, content in complete.items():
             self.assertEqual((folder / 'cv-checkpoints/folds' / name).read_bytes(), content)
+        report_path.unlink()
         with patch.object(cv_checkpoint, '_fit_fold', side_effect=AssertionError('completed CV must not fit')), \
                 patch.object(adaptive_search, 'clone', side_effect=AssertionError('completed final fit must not clone')), \
                 patch.object(adaptive_search, 'accuracy_score', side_effect=AssertionError('completed run must not score')):
-            resumed = self.execute(folder, resume=True, reuse=False)
+            resumed = self.execute(folder, resume=True, reuse=False, refit_seed=first)
+        self.assertEqual(reported_refit(), policies[resumed_seed])
         self.assertTrue(resumed['resumed_completed'])
         self.assertIsNone(resumed['model'])
         self.assertEqual(result['completed'], resumed['completed'])
@@ -305,12 +322,14 @@ class MultiSeedCommandLineTests(unittest.TestCase):
 
     def test_all_command_lines_forward_explicit_and_default_seed_options(self):
         for module in (tune_mnist, tune_mnist_svm, tune_mnist_multiclass):
-            for explicit in (False, True):
-                with self.subTest(module=module.__name__, explicit=explicit):
+            for repeated, refit in ((False, None), (True, None), (True, 42), (True, 97)):
+                with self.subTest(module=module.__name__, repeated=repeated, refit=refit):
                     arguments = ['--data', 'unused.npz', '--run', '--no-cache', '--output-dir',
-                                 str(self.root / (module.__name__ + str(explicit)))]
-                    if explicit:
-                        arguments += ['--cv-seeds', '7', '13', '--refit-seed', '97']
+                                 str(self.root / f'{module.__name__}-{repeated}-{refit}')]
+                    if repeated:
+                        arguments += ['--cv-seeds', '7', '13']
+                    if refit is not None:
+                        arguments += ['--refit-seed', str(refit)]
                     if module is tune_mnist_multiclass:
                         arguments += ['--folds', '2', '--train-size', '20']
                     loader, values = self.loader_values(module)
@@ -320,12 +339,11 @@ class MultiSeedCommandLineTests(unittest.TestCase):
                             contextlib.redirect_stdout(io.StringIO()):
                         module.main(arguments)
                     kwargs = run.call_args.kwargs
-                    if explicit:
+                    if repeated:
                         self.assertEqual(list(kwargs['cv_seeds']), [7, 13])
-                        self.assertEqual(kwargs['refit_seed'], 97)
                     else:
                         self.assertIsNone(kwargs.get('cv_seeds'))
-                        self.assertIsNone(kwargs.get('refit_seed'))
+                    self.assertEqual(kwargs.get('refit_seed'), refit)
 
     def test_preview_multiplies_fit_counts_by_seeds_but_not_candidates(self):
         for module in (tune_mnist, tune_mnist_svm, tune_mnist_multiclass):

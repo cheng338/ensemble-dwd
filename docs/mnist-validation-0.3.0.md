@@ -53,6 +53,22 @@ and were measured once per selected model; they are not repeated benchmark means
 | Kernel DWD | 98.629 / 0.575 | 97.388 / 0.534 | 98.034 / 0.552 |
 | Ensemble kernel DWD | 98.286 / 0.389 | 97.087 / 0.377 | 97.581 / 0.382 |
 
+Each selected SVM ensemble shared its tuned native `C` across all five
+bases and the final SVC. The following counts are from the final training
+fits. The ratio is the coefficient on the squared norm in one base's
+mean-hinge-loss objective divided by that coefficient in the final SVC.
+
+| Digit pair | Rows per SVM base | Rows in final SVC | Base coefficient / final coefficient |
+|---|---:|---:|---:|
+| 2 vs 3 | 483 | 604 | 1.251 |
+| 4 vs 9 | 471 | 353 | 0.749 |
+| 3 vs 8 | 479 | 718 | 1.499 |
+
+On 4 vs 9, each SVM base had a smaller squared-norm coefficient than
+the final SVC. Ensemble DWD used the same mean-loss `lambd` at both
+stages on every pair. The accuracies above compare the two independently
+tuned ensembles under these conventions. [Regularization conventions](ensemble-svm.md#defaults-and-regularization)
+
 CV used 16 external workers with one native thread each. The monitored run
 took 49.08 minutes, with no out-of-memory event or runtime pause. Recorded
 peak process-tree private memory was 3.49 GiB and resident memory 4.14 GiB;

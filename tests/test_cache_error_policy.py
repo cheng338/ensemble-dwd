@@ -7,6 +7,7 @@ small contract tests stub only heavyweight package/native identity discovery.
 """
 from copy import deepcopy
 from pathlib import Path
+import warnings
 
 import joblib
 import numpy as np
@@ -14,9 +15,11 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from dwd.gen_kern_dwd import KernGDWD
+from sklearn import config_context
 from sklearn.svm import SVC
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM
 from ensemble_dwd import _cache as cache
+from ensemble_dwd._failure_context import failure_context
 
 
 DEFAULT = dict(divide="warn", over="warn", under="ignore", invalid="warn")
@@ -47,6 +50,64 @@ def stable_runtime(monkeypatch):
 
 def observe(factory=KernGDWD):
     return cache._runtime_provenance(factory)
+
+
+def test_cache_identity_tracks_sklearn_fit_configuration(stable_runtime):
+    with config_context(skip_parameter_validation=False):
+        checked = observe()
+        with config_context(skip_parameter_validation=True):
+            unchecked = observe()
+            assert joblib.hash(unchecked) != joblib.hash(checked)
+        assert observe() == checked
+
+
+def test_cached_unchecked_bases_do_not_bypass_parameter_validation(tmp_path, stable_runtime):
+    X = np.random.default_rng(41).normal(size=(96, 4))
+    y = np.tile([0, 1], len(X) // 2)
+    model = EnsembleKernelDWD(
+        kernel='poly', kernel_kws={'degree': 2, 'filter_params': 'yes'},
+        M=3, theta=.25, sv_selection_ratio=1., cache_dir=tmp_path,
+        stopping='fixed', max_iter=5, random_state=21,
+    )
+    with config_context(skip_parameter_validation=True):
+        assert not model.fit(X, y).cache_hit_
+        assert model.fit(X, y).cache_hit_
+    with config_context(skip_parameter_validation=False), pytest.raises(ValueError) as failure:
+        model.fit(X, y)
+    context = failure_context(failure.value)
+    assert context['stage'] == 'base_fit'
+    assert context['cached_base_learners'] == 0
+
+
+def test_warm_laplacian_cache_preserves_promoted_underflow(tmp_path, stable_runtime):
+    X = np.array([0., .02, .04, .06, .08, .10, .12, .14, 1000., 1000.01])[:, None]
+    y = np.array([0, 1, 0, 1, 0, 1, 0, 1, 0, 0])
+    settings = dict(M=1, theta=1., sv_selection_ratio=.6, kernel="laplacian", gamma=1.,
+                    kernel_kws={"n_jobs": 2}, random_state=42, stopping="fixed", max_iter=2)
+    with warnings.catch_warnings(), np.errstate(under="warn"), joblib.parallel_config(backend="sequential"):
+        warnings.filterwarnings("ignore", "underflow encountered in exp", RuntimeWarning)
+        model = EnsembleKernelDWD(cache_dir=tmp_path, **settings)
+        assert model.fit(X, y).cache_status_ == "miss"
+        assert model.fit(X, y).cache_hit_
+        warnings.filterwarnings("error", "underflow encountered in exp", RuntimeWarning)
+        for target in (EnsembleKernelDWD(**settings), model):
+            with pytest.raises(RuntimeWarning, match="underflow encountered in exp") as failure:
+                target.fit(X, y)
+            context = failure_context(failure.value)
+            assert context["stage"] == "base_fit" and context["cached_base_learners"] == 0
+        # A safe dataset can still fit under this policy. It must not write a new entry.
+        original = {p: p.read_bytes() for p in cache_payloads(tmp_path)}
+        assert "warning policy" in model.fit(X[:8], y[:8]).cache_status_
+        assert model.cache_key_ is None and not model.cache_hit_
+        assert {p: p.read_bytes() for p in cache_payloads(tmp_path)} == original
+
+
+def test_default_action_error_bypasses_cache_even_without_error_filters(monkeypatch, stable_runtime):
+    with warnings.catch_warnings():
+        warnings.resetwarnings()
+        monkeypatch.setattr(warnings, "defaultaction", "error")
+        with pytest.raises(cache._CacheIdentityError, match="warning policy"):
+            observe()
 
 
 def model_class(family):
@@ -246,7 +307,8 @@ def test_real_rbf_cache_matches_fresh_target_policy(tmp_path, offset, reverse):
         again = EnsembleKernelDWD(**settings, cache_dir=tmp_path).fit(X, y)
         assert target.cache_hit_ is False
         assert target.cache_key_ is None or target.cache_key_ != first.cache_key_
-        expected = "guarded_norm_sum_rel_v2"
+        expected = fresh.final_estimator_.kernel_computation_
+        assert expected in ("guarded_norm_sum_rel_v2", "owned_guarded_norm_sum_v1")
         assert [m.kernel_computation_ for m in target.estimators_] == [expected] * 2
         assert [m.kernel_computation_ for m in fresh.estimators_] == [expected] * 2
         assert target.final_estimator_.kernel_computation_ == expected

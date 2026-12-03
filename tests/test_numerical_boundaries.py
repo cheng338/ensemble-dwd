@@ -37,11 +37,11 @@ class NumericalBoundaryTests(unittest.TestCase):
         self.X = np.linspace(-2., 2., 10)[:, None]
         self.y = np.tile([0, 1], 5)
 
-    def fit_margins(self, margins):
+    def fit_margins(self, margins, **params):
         SequenceDWD.margins = margins
         SequenceDWD.fitted = 0
         model = EnsembleKernelDWD(M=len(margins), theta=.2,
-                                  sv_selection_ratio=1., gamma=.1)
+                                  sv_selection_ratio=1., gamma=.1, **params)
         with patch('ensemble_dwd.estimator.KernGDWD', SequenceDWD):
             model.fit(self.X, self.y)
         self.assertEqual(SequenceDWD.fitted, len(margins) + 1)
@@ -63,6 +63,12 @@ class NumericalBoundaryTests(unittest.TestCase):
         model = self.fit_margins(values)
         assert_array_equal(model.consensus_scores_, np.full(len(self.y), .2))
         assert_array_equal(model.selected_indices_, np.arange(len(self.y)))
+
+    def test_small_integer_batch_size_covers_all_rows_during_overflow_recovery(self):
+        self.X = np.tile(self.X, (30, 1))
+        self.y = np.tile(self.y, 30)
+        model = self.fit_margins([1e308, 1e308], prediction_batch_size=np.uint8(64))
+        assert_array_equal(model.consensus_scores_, np.full(len(self.y), 1e308))
 
     def test_ordinary_consensus_arithmetic_remains_unchanged(self):
         values = [.3, -.7, .1, 1.1, -.2]

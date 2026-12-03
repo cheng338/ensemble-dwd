@@ -114,20 +114,42 @@ class PairRecoveryIntegrationTests(unittest.TestCase):
             yield
 
     def test_real_full_lean_and_retained_models_match_after_partial_resume(self):
+        fit_pair = recovery._fit_pair
+        validate_pair = recovery.validate_model
+
+        def fit_with_extra_state(*args):
+            model = fit_pair(*args)
+            children = ([model] if type(model) is KernGDWD else
+                        [model.final_estimator_, *(model.estimators_ or [])])
+            for child in children:
+                child._future_storage = slice(1, 3)
+                child.diagnostics_['future_diagnostics'] = {'unknown': slice(2, 4)}
+            return model
+
+        def validate_restored(model, estimator, X, y):
+            validate_pair(model, estimator, X, y)
+            if type(model) is KernGDWD and hasattr(model, '_future_storage'):
+                self.assertEqual(model._future_storage, slice(1, 3))
+                self.assertEqual(model.diagnostics_['future_diagnostics'], {'unknown': slice(2, 4)})
+                restored_children.append(model)
+
         for mode in ('full', 'lean', 'retained'):
             with self.subTest(mode=mode):
                 baseline, restored = [], []
+                restored_children = []
                 with self.observe_models(baseline):
                     expected = self.execute(mode + '-plain', mode=mode, enabled=False)
                 with self.observe_models(restored), self.interrupt_after_two_pairs(), \
+                        patch.object(recovery, '_fit_pair', fit_with_extra_state), \
                         self.assertRaisesRegex(KeyboardInterrupt, 'controlled pair boundary'):
                     self.execute(mode, mode=mode)
                 before = hashes(self.root / mode / 'cv-checkpoints', '*.pkl')
                 self.assertEqual(len(before), 2)
                 completed_before = hashes(self.root / mode / 'cv-checkpoints/folds', '*.json')
                 self.assertEqual(len(completed_before), 1)
-                with self.observe_models(restored):
+                with self.observe_models(restored), patch.object(recovery, 'validate_model', validate_restored):
                     actual = self.execute(mode, mode=mode, resume=True)
+                self.assertEqual(len(restored_children), 6 if mode == 'retained' else 2)
                 self.assertEqual(len(restored), 2)
                 for expected_model, actual_model in zip(baseline, restored):
                     for name in ('scaler', 'pairs', 'rows', 'models'):

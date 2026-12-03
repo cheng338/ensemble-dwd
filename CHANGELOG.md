@@ -3,6 +3,31 @@
 This package originated in Chang Cheng's ensemble DWD research scripts
 accompanying his dissertation.
 
+## 0.4.2.dev3 (development)
+
+- Add `EnsembleKernelDWD.prediction_jobs` and per-call overrides on `predict`
+  and `decision_function`. The default is one worker. A value of two requests
+  parallel prediction across eligible final-model query batches in DWD.
+  This release requires the paired `dwd>=2.0.3.dev3,<2.1`.
+
+## 0.4.2.dev2 (development)
+
+- Add `OvOClassifier.prediction_jobs` for shared-memory pair voting in
+  `predict` and `vote_counts`. The default is one. DWD 2.0.3.dev2 supplies
+  the fitted-model eligibility check.
+- Carry the caller's scikit-learn configuration into parallel OvO pair fits
+  and into each DWD ensemble base learner's fit and scoring step.
+- Include scikit-learn configuration in the identity of cached base fits.
+- Preserve private edits to memory-mapped training data when an external
+  joblib backend dispatches pair fits despite a request for one job.
+
+## 0.4.2.dev1 (development)
+
+- Require `dwd>=2.0.3.dev1,<2.1`. The estimators and examples use DWD's
+  public interfaces for labels, solver diagnostics, reporting and fitted
+  state. The DWD 2.0.2 wheel lock belongs to Ensemble DWD 0.4.1. See the
+  [DWD compatibility guide](docs/dwd-compatibility.md).
+
 ## 0.4.1
 
 - The pandas minimum for the test extra is 2.2.0 on Python 3.11 and 3.12,

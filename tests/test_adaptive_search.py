@@ -153,7 +153,7 @@ class AdaptiveSearchTests(unittest.TestCase):
                 prefix + 'sv_selection_ratio': list(FRACTIONS)}
 
     def execute(self, *, surface='interior', failure=None, grid=None, config=None,
-                jobs=1, generator=False, prefix='ensemble__', regularization='lambd'):
+                jobs=1, generator=False, prefix='ensemble__', regularization='lambd', error_policy='nan'):
         self.sequence += 1
         self.run_dir = new_run_directory(self.root / str(self.sequence))
         ResponseSurfaceClassifier.events = []
@@ -177,7 +177,7 @@ class AdaptiveSearchTests(unittest.TestCase):
             return example.run_adaptive_search(
                 pipeline, self.grid(prefix=prefix, regularization=regularization) if grid is None else grid,
                 self.X_train, self.y_train, self.X_test, self.y_test, folds, self.run_dir,
-                config=config, jobs=jobs, error_policy='nan')
+                config=config, jobs=jobs, error_policy=error_policy)
 
     def assert_protocol(self, result, *, final):
         calls = RecordedCheckpointedCV.calls
@@ -269,6 +269,15 @@ class AdaptiveSearchTests(unittest.TestCase):
                     config=example.AdaptiveSearchConfig(max_candidates=budget, refine=False))
                 self.assertEqual(len(result['cv_results']['params']), expected_candidates)
                 self.assertIn('candidate_budget', str(result['review']['reasons']))
+                summary = result['eligibility_summary']
+                original = summary['original_search']
+                self.assertEqual(original['coverage'], 'refused_before_dispatch')
+                self.assertEqual(original['candidates']['evaluated'], expected_candidates)
+                self.assertEqual(original['evaluations']['committed'], 5 * expected_candidates)
+                self.assertEqual(original['refused_stage']['dispatched_evaluations'], 0)
+                self.assertGreater(original['refused_stage']['proposed_candidates'], 0)
+                self.assertEqual(summary['sampling']['cv']['policy'], 'unavailable')
+                self.assertIsNone(summary['selected_candidate_index'])
                 self.assert_held(result)
 
     def test_unresolved_boundary_at_expansion_limit_holds_final_fit(self):
@@ -313,6 +322,29 @@ class AdaptiveSearchTests(unittest.TestCase):
         self.assertFalse(any(e[0] == 'fit' and len(e[1]) == 20 for e in ResponseSurfaceClassifier.events))
         self.assertFalse(any(e[0] == 'predict' and min(e[1]) >= 100 for e in ResponseSurfaceClassifier.events))
         self.assertFalse((self.run_dir / 'completed.json').exists())
+        summary = json.loads((self.run_dir / 'eligibility-summary.json').read_text())
+        original = summary['original_search']
+        self.assertEqual((summary['state'], summary['stopping_reason']), ('failed', 'no_fully_eligible_candidate'))
+        self.assertIsNone(summary['selected_candidate_index'])
+        self.assertEqual(original['coverage'], 'complete')
+        self.assertEqual(original['completed_stages'], ['coarse'])
+        self.assertEqual(original['candidates']['excluded'], original['candidates']['evaluated'])
+        self.assertEqual(original['candidates']['excluded'], 45)
+        self.assertEqual(original['evaluations']['ineligible'], 225)
+        status = json.loads((self.run_dir / 'status.json').read_text())
+        self.assertEqual(status['failure']['category'], summary['stopping_reason'])
+
+    def test_fail_fast_preserves_typed_error_and_marks_stage_coverage_unknown(self):
+        with self.assertRaises(IneligibleSubsetError):
+            self.execute(failure='invalid_all', error_policy='raise')
+        summary = json.loads((self.run_dir / 'eligibility-summary.json').read_text())
+        original = summary['original_search']
+        self.assertEqual(summary['stopping_reason'], 'ineligible_subset')
+        self.assertEqual(original['coverage'], 'completed_stages_only')
+        self.assertEqual(original['completed_stages'], [])
+        self.assertEqual(original['candidates']['excluded'], 0)
+        self.assertEqual(original['incomplete_stage']['planned_candidates'], 45)
+        self.assertIsNone(original['incomplete_stage']['committed_evaluations'])
 
     def test_unexpected_numerical_failure_propagates_despite_nan_policy(self):
         with self.assertRaisesRegex(FloatingPointError, 'unexpected numerical failure'):

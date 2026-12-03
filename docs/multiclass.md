@@ -68,8 +68,7 @@ As in the binary API, `lambda_dissertation = 2 * lambd` under the practical
 mean-loss objective with the dissertation's one-half penalty convention.
 
 The optional RBF calculation is also shared through cloning:
-`OvOClassifier(EnsembleKernelDWD(rbf_computation='direct'))`. In the README's
-pipeline its parameter name is `ovo__estimator__rbf_computation`. For eligible
+`OvOClassifier(EnsembleKernelDWD(rbf_computation='direct'))`. In the [multiclass grid-search pipeline](#multiclass-grid-search) its parameter name is `ovo__estimator__rbf_computation`. For eligible
 new fits, the default `'standard'` selectively repairs cancellation-sensitive
 distances; `'direct'` uses coordinate differences for every pair. Both policies
 are supplied by the paired DWD dependency. Direct computation can change
@@ -88,6 +87,66 @@ For an optional SVM comparison, the same wrapper accepts
 `EnsembleKernelSVM`; use `mnist_svm_param_grid` with the
 `ovo__estimator__` prefix. Its distinct method, attribution and usage example
 are documented in [the SVM comparator guide](ensemble-svm.md#multiclass-use).
+
+## Multiclass grid search
+
+The following example tunes multiclass ensemble DWD. Each candidate uses
+one parameter configuration across all class pairs. Supply training and test
+pixels already in `[0, 1]`, dividing raw `0-255` values by 255 once and leaving
+already scaled values unchanged. No further pixel transformation is applied.
+
+```python
+from joblib import parallel_config
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.pipeline import Pipeline
+from threadpoolctl import threadpool_limits
+from ensemble_dwd import EnsembleKernelDWD, OvOClassifier, mnist_param_grid
+
+pipeline = Pipeline([
+    ('ovo', OvOClassifier(EnsembleKernelDWD(
+        M=5, random_state=42, store_base_estimators=False,
+        cache_dir='.ensemble-dwd-cache', base_jobs=1,
+    ), n_jobs=1)),
+])
+# A single candidate's parameters are shared across all class pairs.
+search = GridSearchCV(
+    pipeline, mnist_param_grid(prefix='ovo__estimator__'),
+    cv=StratifiedKFold(5, shuffle=True, random_state=42),
+    scoring='accuracy', n_jobs=1, error_score='raise',
+)
+# with parallel_config(n_jobs=1), threadpool_limits(limits=1):
+#     search.fit(X_train_unit, y_train)
+#     search.score(X_test_unit, y_test)  # Evaluate only after tuning is complete.
+```
+
+`vote_counts(X)` returns integer votes in `classes_` order. See the
+[resource and diagnostics guide](#resource-use-and-diagnostics) to locate
+a pair's sampled and selected rows in the complete training data.
+
+In `0.4.1`, direct fits and accuracy scoring preserve large class IDs
+from pandas sparse `uint64` arrays, nullable integer arrays, and categoricals
+with sparse integer categories. When scikit-learn splits the data outside the estimator,
+prepare large integer targets before calling the search. For a zero-filled
+sparse Series, `y.to_numpy(dtype="uint64", copy=True)` preserves adjacent
+IDs above `2**53`. Use the original Series before any lossy row selection.
+
+In Ensemble DWD `0.4.1`, `OvOClassifier.fit` preserves the feature
+layout of contiguous transposes of NumPy memory maps. Before sending pairs
+to process workers, it copies features or labels backed by a copy-on-write
+map (mode `'c'`) so workers see the parent's private edits. It also copies
+mapped features or labels that reverse an axis of length greater than one,
+such as `X_map[::-1]` or `X_map[:, ::-1]`. Each affected input is copied
+once per fit. Serial and threaded pair fits use the parent-visible arrays
+directly.
+
+With the earlier `0.4.0` release, make an owning copy of each affected
+input before calling `OvOClassifier.fit` with process workers. This applies
+to contiguous transposes whose order differs from the backing map, privately
+edited features or labels, and reversed mapped views. Use
+`X = np.array(X, order='K', copy=True)` or `y = np.array(y, copy=True)` as
+appropriate. With either version, make the same copies before calling an
+outer process-parallel `GridSearchCV.fit`. The outer search sends inputs to
+workers before the classifier receives them.
 
 ## Validation behavior
 
@@ -171,7 +230,13 @@ accepts only 1. Outer CV `--jobs` defaults to 1 and controls independent CV
 tasks. See [native threads by phase](method.md#native-threads-by-phase).
 
 Pair fits stay sequential within each outer CV worker. No data are loaded
-without `--run`.
+without `--run`. From the Ensemble checkout root, use these examples in POSIX
+shell, PowerShell, or Command Prompt with a local split MNIST archive.
+
+```shell
+python examples/tune_mnist_multiclass.py --smoke-grid
+python examples/tune_mnist_multiclass.py --data mnist.npz --train-size 6000 --jobs 8 --smoke-grid --run
+```
 
 `--smoke-grid` overrides the adaptive budget to four total candidates, zero
 expansions and no refinement, even if other limit/refinement flags were supplied.
@@ -191,8 +256,9 @@ runtime. Verified completed folds are reused; unfinished fits restart by
 default. The option below can retain completed pairs inside those folds. An
 interrupted final fit has no optimizer checkpoint. If the completion receipt
 has already been committed, a verified resume performs no fitting or scoring
-and returns `model=None`. A crash before that
-receipt is committed can require final fitting and scoring again. See the
+and returns `model=None`. If a scoring claim exists without committed
+completion, automatic recovery refuses another fit or held-out score.
+See the
 [shared workflow](method.md#validation-and-proposed-search-space) for records,
 ownership checks and failure handling.
 
@@ -353,10 +419,50 @@ it does not mislabel a new computation as continuation of the old one.
 
 Pair fitting is sequential by default. Set `OvOClassifier.n_jobs` for a
 standalone parallel fit, or leave it at 1 while parallelizing CV candidates.
-Do not multiply both worker counts without an explicit resource budget.
+Budget CV workers, pair workers, ensemble base learners (`base_jobs`), and
+native numerical threads together. Pair and base workers inherit the caller's
+scikit-learn configuration and NumPy floating-point error modes. An installed
+NumPy error handler or a `print` error mode keeps the pair loop on the caller.
+Each binary child controls its base fits and may delegate kernel evaluation to
+another library. For caller-thread NumPy handling throughout a stock fit, use
+one pair worker, `base_jobs=1` for an ensemble child, and one job for any
+delegated kernel. An enclosing sequential joblib context also caps supported
+delegated kernels that would otherwise inherit a higher job count.
 The tuning example bounds dispatched jobs and limits native library work to
 one thread per outer CV worker. Pair feature matrices are formed inside their
 worker, rather than constructing all pair matrices before dispatch.
+
+`prediction_jobs` sets a separate maximum for `predict` and `vote_counts`.
+The default of 1 evaluates each pair on the caller's thread. For example,
+on a fitted classifier with standard dense Gaussian DWD pairs, a standalone
+program can request two shared-memory workers for its next prediction.
+
+```python
+from threadpoolctl import threadpool_limits
+
+model.set_params(prediction_jobs=2)
+with threadpool_limits(limits=1):
+    labels = model.predict(X)
+```
+
+Each worker evaluates a group of fitted pairs on the same rows. The caller
+adds their integer votes and returns one label per observation in input order.
+During voting, DWD scores each binary model on the thread evaluating its
+pair. This also applies inside pipelines and custom wrappers that call DWD.
+The pool starts and joins within each public call. Small calls can take longer.
+The scheduler checks the native libraries on the caller and on the candidate
+workers before evaluating pairs. If a library still uses multiple threads,
+the caller evaluates the pairs serially. The same applies to unsupported
+children, nested calls and order-sensitive numerical callbacks. The scheduler
+admits Linux and 64-bit x86 Windows. On Windows it also checks that the caller
+and each worker use the standard floating-point control word, including
+round-to-nearest and gradual underflow. Other modes use the caller's thread.
+NumPy policies that mix warnings and exceptions, request underflow warnings
+or use a callback also select the caller thread. With ordinary warning output,
+messages from concurrent pairs can appear in a different order.
+In applications with other active numerical work, configure native limits at process startup
+because threadpoolctl can change process-wide BLAS settings. Study examples always
+set `prediction_jobs=1` for their timed final model.
 
 `predict` accumulates votes in batches. `vote_counts` returns all class vote
 counts when requested. These counts are not probabilities or decision margins.

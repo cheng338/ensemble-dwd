@@ -113,6 +113,15 @@ class StageReportingWorkflowTests(unittest.TestCase):
         expected = search.next_search_stage(*args)
         with patch.object(search, 'grid_proposal', side_effect=RuntimeError('report failure')):
             actual = search.next_search_stage(*args)
+            fixture = self.fixture()
+            held = fixture.execute(config=search.AdaptiveSearchConfig(max_candidates=1))
+        summary = held['eligibility_summary']['original_search']
+        self.assertEqual(summary['coverage'], 'refused_before_dispatch')
+        self.assertEqual(summary['refused_stage']['stage'], 'coarse')
+        self.assertEqual(summary['refused_stage']['dispatched_evaluations'], 0)
+        self.assertIsNone(summary['refused_stage']['proposed_candidates'])
+        self.assertEqual(summary['candidates']['evaluated'], 0)
+        self.assertFalse(ResponseSurfaceClassifier.events)
         self.assertEqual(actual['proposal_report']['reporting_status'], 'unavailable')
         for key in ('state', 'phase', 'candidates', 'review'):
             self.assertEqual(parameter_hash(expected[key]), parameter_hash(actual[key]))
@@ -130,6 +139,9 @@ class StageReportingWorkflowTests(unittest.TestCase):
         self.assertIsNone(proposal['new_candidate_count'])
         self.assertFalse(proposal['candidate_list_complete'])
         self.assertTrue(proposal['parameter_limits'])
+        self.assertEqual(search._refused_stage(outcome)['dispatched_evaluations'], 0)
+        self.assertIsNone(search._refused_stage({'review': {'stopping_reason':
+            'ratio_round_budget: local bracket or stability remains unresolved'}}))
 
 
 if __name__ == '__main__':

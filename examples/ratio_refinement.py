@@ -247,13 +247,13 @@ unchanged parent records to retain the original fixed parameter values/types.
                   'candidates': [] if candidates is None else candidates, 'review': review}
         if proposal_description is not None and review is not None:
             from stage_reporting import candidate_budget, safe_report
-            result['proposal_report'] = safe_report(lambda: {
+            result['proposal_report'] = {
                 'kind': 'ratio_refinement', 'decision': 'refused',
                 'stopping_reason': review['stopping_reason'],
                 'proposal': proposal_description,
-                'budget': candidate_budget(coefficient_config.max_candidates, len(records),
-                                           proposal_description.get('new_candidate_count'), False),
-            })
+                **safe_report(lambda: {'budget': candidate_budget(
+                    coefficient_config.max_candidates, len(records), proposal_description.get('new_candidate_count'), False)}),
+            }
         return result
 
     def finish(reason, accepted=False):

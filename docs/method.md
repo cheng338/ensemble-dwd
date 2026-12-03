@@ -58,6 +58,12 @@ unused by the base learners but remain available for scoring and final selection
 Disjointness applies within one binary fit, including each OvO class pair.
 The final selected set is drawn from that fit's complete training set.
 
+With the same ordered rows, block size, `M` and integer seed, Ensemble DWD
+and Ensemble SVM draw the same blocks. This pairs comparisons of parameters
+or methods on a fold. Changing row order can put different observations in
+those blocks. A supplied NumPy `RandomState` is copied at its current state.
+`None` starts a fresh private generator on each fit.
+
 The permutation does not use the labels. There is no class conditioning,
 stratification, redraw, or replacement of rows after sampling. Both binary
 classes must appear in every sampled block. `IneligibleSubsetError` is raised
@@ -128,6 +134,25 @@ MM equation-residual refinement.
 The default `q=1` matches the dissertation's stated loss. Generalized positive
 `q` values, when requested, describe an extension of that method.
 
+### Fitting and scoring weights
+
+`EnsembleKernelDWD`, `EnsembleKernelSVM` and `OvOClassifier` do not accept
+training `sample_weight`, including an explicit `None`. Their inherited
+`score(X, y, sample_weight=weights)` still supports weighted accuracy. These
+estimators cannot be used as AdaBoost base estimators requiring weighted fits.
+
+DWD 2.0.0 removed its formerly unsupported weight
+arguments. Direct users of its base estimators or standalone solvers must omit
+the argument and use the documented keyword boundaries for other controls.
+Saved DWD metadata requests are not rewritten, and cloning retains stale
+requests; construct a fresh estimator from its parameters and reapply only
+supported requests before refitting. See DWD's
+[argument and metadata migration](https://github.com/cheng338/dwd/blob/v2.0.2/docs/fitting_and_conic_persistence.md#fitting-arguments-and-metadata).
+
+DWD's separate conic DWD/SVM persistence and margin-expression repairs do not
+change this package's kernel ensemble algorithms. `EnsembleKernelSVM` uses
+scikit-learn's SVC, not `dwd.svm.SVM`; conic timings are not ensemble timings.
+
 ### Public solver API upgrade
 
 Ensemble DWD 0.4.0 introduced this migration with DWD 2.0.1. DWD 2.0.0
@@ -177,6 +202,15 @@ for all subset models and the final refit. Numeric gamma values are also
 shared. With external preprocessing in a cross-validation pipeline, this is
 the transformed training fold, not the held-out fold. The shared value is
 available as `gamma_` after fitting.
+
+For `gamma="scale"` the implementation evaluates `1.0 / (n_features * X.var())`
+on the float64 input. If the computed variance is zero, constant input uses
+1 and nonconstant input raises an error. A nonfinite variance or computed
+gamma requires rescaling or an explicit numeric gamma. The order of operations can
+give different last bits from the earlier `(1.0 / n_features) / variance`.
+For `gamma="auto"` the coefficient is `1 / n_features`. Supply the same
+numeric coefficient to share it across implementations or class pairs.
+
 For kernels that do not use top-level gamma, including linear and callable
 kernels, `gamma_` is `None`. A callable receives its explicit `kernel_kws`
 only; the estimator does not inject top-level gamma into that callable.
@@ -221,7 +255,11 @@ existing residual checks in optimized Cholesky MM. It requires
 are supported. New ensembles default to `'auto'`, resolving to adaptive for
 eligible auto/Cholesky learners and `refinement_first` for spectral/L-BFGS.
 Explicit settings remain available. Automatic spectral recovery uses the original check
-order, and anchor recovery retains its original checks. The option does not
+order, and anchor recovery retains its original checks. After fitting,
+`requested_residual_check_order_` records the ensemble request and
+`residual_check_order_` the final learner's effective policy. Each
+`base_diagnostics_` entry preserves its own reported request and orders,
+including recovery on a different backend. The option does not
 loosen tolerances or recovery limits, but a different accepted coefficient
 state can change finite-iteration scores, selected rows and predictions.
 Validate it through the complete ensemble before relying on its results.
@@ -239,6 +277,20 @@ training kernel needs at least
 `8 * max(floor(theta*n), floor(sv_selection_ratio*n), 2)**2` bytes in float64;
 factorization, recovery, feature storage and other workers require additional
 memory. This formula is a lower bound, not an estimate of peak RAM.
+
+### Factor and inverse actions
+
+`linear_action="factor"` is the default for the DWD shifted system.
+An explicit `"inverse"` constructs the inverse once per eligible solve for
+repeated matrix-vector actions. The kernel acceptance and recovery checks
+still apply. Each active fit adds `8*n*n` bytes for the inverse, and setup
+can hold three arrays of that size plus native workspace. Budget for each
+concurrent learner. The inverse is discarded after the solve. The
+fitted ensemble reports `requested_linear_action_` and the final learner's
+effective `linear_action_`. The base policies remain available in lean and
+cached diagnostics.
+Short fits may not amortize setup. A paired dependency that cannot honor
+the explicit option raises `ImportError`.
 
 ### Choosing optimality stopping
 
@@ -296,10 +348,8 @@ For eligible new fits, the default `'standard'` selectively recomputes
 cancellation-sensitive distances using coordinate differences while retaining
 the original arithmetic for unflagged pairs. Other standard routes retain
 their existing construction. Neither policy guarantees universally correct
-rounding or identical predictions for every batch shape. These policies are
-provided by the paired DWD dependency. See the [package metadata](../pyproject.toml)
-for the required DWD version and the [dependency lock](../requirements-dwd.txt)
-for the DWD 2.0.2 wheel hashes used by Ensemble DWD 0.4.1.
+rounding or identical predictions for every batch shape. The paired DWD dependency provides both policies.
+[Development dependency range and released-pair instructions](dwd-compatibility.md).
 
 Direct computation supports the named `kernel='rbf'` with the corrected Schur
 solver used by this estimator. Set gamma through the usual top-level `gamma`
@@ -333,8 +383,8 @@ sensitive synthetic cases did change selections and labels.
 The option is included in cache and checkpoint identity. Old fitted models
 retain their original kernel policy; changing the constructor parameter
 affects the next fit. Configure `ensemble__rbf_computation='direct'` in the
-binary pipeline shown in the README, or
-`ovo__estimator__rbf_computation='direct'` in its multiclass pipeline. The
+binary [search pipeline](#binary-grid-search), or
+`ovo__estimator__rbf_computation='direct'` in the [multiclass pipeline](multiclass.md#multiclass-grid-search). The
 existing parameter grids and command-line defaults remain unchanged. This
 option applies to ensemble DWD, not `EnsembleKernelSVM`.
 
@@ -394,9 +444,9 @@ fitted child models. Changing the constructor parameter affects the next
 fit; it does not alter an existing predictor. Missing fitted affine metadata
 retains standard scoring, while missing requested policy uses joint for new
 fits. Base-cache and example CV identities distinguish requested
-policies; base caches also bind the concrete policy forwarded to the dependency. In the README's binary pipeline use
+policies; base caches also bind the concrete policy forwarded to the dependency. In the [binary pipeline](#binary-grid-search) use
 `ensemble__affine_computation='joint'`, or
-`ovo__estimator__affine_computation='joint'` in its multiclass pipeline.
+`ovo__estimator__affine_computation='joint'` in the [multiclass pipeline](multiclass.md#multiclass-grid-search).
 The commands inherit the estimator default while retaining their search
 grids. This scoring policy applies to ensemble DWD, not `EnsembleKernelSVM`.
 
@@ -451,7 +501,7 @@ are discarded. Changing the constructor setting affects the next fit and does
 not modify an existing predictor. Old serialized models retain the standard
 constructor setting.
 
-In the README's pipelines use `ensemble__exact_recovery='extended'` or
+In the [binary](#binary-grid-search) and [multiclass](multiclass.md#multiclass-grid-search) pipelines use `ensemble__exact_recovery='extended'` or
 `ovo__estimator__exact_recovery='extended'`. Search grids and command-line
 defaults remain unchanged. This option applies to ensemble DWD, not
 `EnsembleKernelSVM`.
@@ -534,6 +584,34 @@ estimator subclasses bypass caching because their behavior is not identified
 safely for this reuse. `cache_hit_`, `cache_key_`, and `cache_status_` report the
 outcome. Cached state is an optimization of external CV execution; it does not
 introduce internal parameter tuning.
+
+A local cache accepts strings and path-like objects, including long Windows
+paths. Where processes contend on POSIX, each waits for the same exclusive
+lock by polling at 50 ms intervals. For `ENOLCK` or unsupported locking on a
+network mount, select a trusted private directory on a filesystem that supports
+process locks or ask its administrator to restore locking. Same-host workers
+can share a local scratch directory. The package raises before computing
+under an unavailable lock.
+
+The key includes the calling thread's four NumPy error modes. Active `call` or
+`log` modes bypass caching because the handler may change state. An inactive
+registered handler permits reuse. The package rechecks the error policy
+before admitting or publishing entries. On a cache hit, `base_execution_`
+describes the worker and runtime policy that produced the bases. Check
+`cache_hit_` and `subset_indices_` to distinguish restored and newly fitted
+bases. [Parallel base diagnostics](parallel-base-fitting.md#caching-diagnostics-and-interruption).
+
+Each cache observation checks source, native libraries, loaded modules and
+runtime identity. Importing an additional native module can change a key.
+Repeated inexpensive fits can cost less than provenance checks, locks and I/O.
+The detailed [cache identity](candidate_changes.md#cache-identity) and
+[observation notes](candidate_changes.md#040-base-cache-observations)
+cover inventory changes, bypass conditions and measured costs.
+
+The DWD and SVM base caches also bypass reuse whenever a Python warning
+filter or the default warning action specifies `error`. Each base fit then
+runs under the caller's warning policy, including when the error rule targets
+an unrelated warning or an earlier rule takes precedence.
 
 Forced termination can leave unpublished `<key>.<random>.joblib.tmp` or
 `.json.tmp` files. Cache lookups ignore these temporary names; they do not
@@ -622,17 +700,25 @@ caller-prepared features.
 
 ## Validation and proposed search space
 
-Use a pipeline containing one scaler followed by `EnsembleKernelDWD`. Each
-cross-validation training fold fits its own scaler, constructs its own base
-subsets, resolves gamma, selects retained rows, and trains its own final model.
-Validation rows are used only for scoring. Scaling each subset independently
-would define a different metric across the base learners.
+For MNIST, the default pipeline applies the declared fixed pixel range
+transformation throughout. Unit scaling learns no training-fold statistics.
+If you choose variance standardization, fit one scaler on each complete CV
+training fold and apply it to that fold's validation rows. All base learners
+and the final learner in a fold share the same transformed feature space.
+Each training fold supplies its own subsets, resolved gamma, retained rows
+and final model. Only the scoring step sees validation rows.
 
 `mnist_param_grid(prefix='')` returns five lambda values, five gamma values,
 one fixed 10% sampling rate and five retention fractions: 125 candidates.
 `broad=True` restores the historical nine-by-nine coefficient grid with the
-same outer endpoints, for 405 candidates. Exact values are listed in the
-[README](../README.md#parameter-search). The prefix is the literal sklearn
+same outer endpoints, for 405 candidates. The default uses `2**e` for `lambd`
+with `e` in `[-30, -22, -14, -6, 0]` and `10**e` for `gamma` with `e` in
+`[-8, -6, -4, -2, 0]`. The broad grid uses lambda exponents
+`[-30, -26, -22, -18, -14, -10, -6, -2, 0]` and every integer gamma
+exponent from -8 through 0. Both grids use `theta=0.1`
+and `sv_selection_ratio` in `[0.1, 0.15, 0.2, 0.25, 0.3]`. With five folds,
+one seed and `M=5`, the initial stage costs up to 3,750 or 12,150 DWD fits,
+respectively, before base-cache reuse. See the [binary grid search](#binary-grid-search). The prefix is the literal sklearn
 parameter prefix, such as `ensemble__`; configure `M=5`, `q=1`, the RBF kernel
 and stopping controls on the estimator. The helper only returns fresh lists.
 
@@ -725,6 +811,112 @@ data. Missing, unreadable or malformed notes are not coerced into strings.
 The notes field is absent when no valid notes are available. Earlier records
 without it remain readable; missing historical notes are not reconstructed.
 
+### Binary grid search
+
+Use scikit-learn's ordinary `GridSearchCV` to tune the complete ensemble and
+score predictions from its final refitted model. DWD's optional shared-fold
+search applies to its standalone `KernMD` estimator. This MNIST example assumes training and test pixels are already
+floating-point values in `[0, 1]`: divide raw `0-255` pixels by 255 once, and
+leave already scaled pixels unchanged. The pipeline applies no further
+pixel transformation. Any learned preprocessing belongs inside the CV pipeline.
+
+```python
+from joblib import parallel_config
+from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.pipeline import Pipeline
+from threadpoolctl import threadpool_limits
+from ensemble_dwd import EnsembleKernelDWD, mnist_param_grid
+
+pipeline = Pipeline([
+    ('ensemble', EnsembleKernelDWD(
+        cache_dir='.ensemble-dwd-cache', store_base_estimators=False, base_jobs=1,
+    )),
+])
+search = GridSearchCV(
+    pipeline,
+    mnist_param_grid(prefix='ensemble__'),
+    cv=StratifiedKFold(5, shuffle=True, random_state=42),
+    scoring='accuracy', n_jobs=1, error_score='raise',
+)
+# Run explicitly when the data and computational budget are ready:
+# with parallel_config(n_jobs=1), threadpool_limits(limits=1):
+#     search.fit(X_train_unit, y_train)
+#     search.score(X_test_unit, y_test)  # Evaluate only after tuning is complete.
+```
+
+The search's `n_jobs` sets the number of CV workers. Its timed full-training
+refit runs in the calling process, where the scope sets one job and one
+native thread and the ensemble uses one base worker.
+
+For this binary pipeline, scikit-learn can also record how many base learners
+met the stationarity target and whether the final learner met it. Configure
+these scorers before fitting. The `refit` setting selects by accuracy.
+
+```python
+def stationary_bases(fitted, X, y):
+    return int(fitted.named_steps['ensemble'].converged_[:-1].sum())
+
+def stationary_final(fitted, X, y):
+    return int(fitted.named_steps['ensemble'].converged_[-1])
+
+search.set_params(scoring={'accuracy': 'accuracy', 'bases_met': stationary_bases,
+                           'final_met': stationary_final}, refit='accuracy')
+```
+
+Read `split0_test_accuracy`, `split0_test_bases_met` and `split0_test_final_met`
+in `cv_results_` for the first fold, and the corresponding columns for the
+other folds. The checkpointed binary and multiclass commands summarize all
+candidates and roles in `accumulated-cv.json`.
+
+This example stops on every fit error, including an expected
+single-class selection. For a broad search, the [checkpointed MNIST command](#running-the-mnist-commands)
+excludes `IneligibleSelectionError` and its `IneligibleSubsetError`
+subclass while still stopping on unexpected failures.
+
+### Running the MNIST commands
+
+From the Ensemble checkout root, run the following commands in POSIX shell,
+PowerShell, or Command Prompt. Previewing a budget requires no data. To fit,
+supply a local NumPy archive with `x_train/y_train/x_test/y_test`, their
+`X_train/X_test` equivalents, or `X/y`. The command preserves supplied
+training and test splits. With `X/y` it sets aside a stratified 25% test
+partition before tuning.
+
+```shell
+python examples/tune_mnist.py
+python examples/tune_mnist.py --data mnist.npz --jobs 2 --output-dir results/mnist-search --run
+python examples/tune_mnist.py --data mnist.npz --jobs 2 --output-dir results/mnist-search --run --resume
+python examples/tune_mnist.py --broad-grid --max-candidates 1000 --no-refine
+python examples/tune_mnist.py --refine-ratio --max-ratio-rounds 3 --ratio-tol 0.01
+python examples/tune_mnist.py --confirm-max-iter 300 --confirm-top-k 3
+```
+
+### Counting excluded candidates
+
+The three adaptive tuning commands write `eligibility-summary.json`.
+Its `sampling` section identifies the training data and folds, CV ensemble
+seed policy and final-refit seed policy. In `original_search.candidates`,
+`fully_eligible` counts distinct settings that scored on every required fold
+and seed. `excluded` counts settings with at least one ineligible evaluation.
+If one setting fails on three fold-seed combinations, it contributes one to
+`candidates.excluded` and three to `evaluations.ineligible`.
+
+In each `by_cause` field, `ineligible_subset` means the disjoint base blocks
+could not be formed or a sampled block lacked a class. `ineligible_selection`
+means the final ranked selection had too few rows or only one class. One
+candidate can appear under both causes on different draws. A failed OvO pair
+explains one whole-model evaluation. An equivalent
+fold supplies one outcome for its destination setting. A replay counts that
+outcome once. The larger-budget DWD shortlist has separate counts in
+`numerical_confirmation`.
+
+Read `original_search.coverage` before quoting a denominator. A stage held
+before dispatch has zero evaluations. For an unfinished stage,
+`committed_evaluations: null` means the totals cover completed stages only.
+Individual fold receipts may exist, and a fail-fast exception can occur
+before the first fold score is saved. A completed stage with every setting
+excluded retains its counts even when there is no winner.
+
 ### Ensemble failure evidence
 
 Binary ensemble DWD and the ensemble SVM comparator attach a small
@@ -810,12 +1002,20 @@ policy and budgets, job count, and CV-worker runtime match. Common sources and
 libraries must remain unchanged. The coordinator is checked separately under
 [checkpoint runtime identity](#checkpoint-runtime-identity); mismatched identity
 or live ownership blocks reuse.
-The MNIST CLIs permit an input archive to move or be renamed while its decoded
-data and all other identity fields remain unchanged. The original archive path
-is saved as a location observation, separately from resume identity; the current
-path is printed before starting the workflow. This does not allow moving the run/cache or
-changing code, runtime, data or search settings. See the
-[archive-location and resume contract](../README.md#parameter-search).
+The input archive can move or be repackaged when its decoded training and
+held-out arrays match. The original path remains in `archive-location.json`
+for the binary commands and `data-selection.json` for multiclass. Each
+invocation prints the current path. Multiclass also checks full source-split
+fingerprints, archive keys and selected row indices. The original output
+and cache locations still apply. Older path-bearing identities require the
+frozen workflow or a fresh run directory.
+
+A checksum failure calls for preserving the record and investigating its
+integrity. For an authenticated manifest with changed settings, the error
+can name a bounded set of differing top-level fields without printing their
+values. A mismatched fold or other receipt establishes only that it has a
+different stored identity.
+
 Unfinished fits restart by default; supported multiclass runs can enable
 [completed-pair recovery](multiclass.md#completed-pair-recovery).
 Interruptions retain completed evidence and record
@@ -880,7 +1080,53 @@ universally optimal or mandated by the dissertation.
 
 ### Checkpoint runtime identity
 
-The `execution-role-v1` policy separates common source/library identity, the
+Keep package sources and libraries immutable during a run. A filesystem
+observation is not an atomic snapshot of concurrent edits. For the scope of
+source checks and the Python 3.11 fallback, see the [inventory notes](candidate_changes.md#040-checkpoint-inventory).
+
+Checkpoint identity includes the selector source in `tune_mnist.py`. Before
+reuse and adaptive selection, the workflow also checks a finite reviewed set
+of fourteen selector and exact-accuracy helpers and their dependencies against
+the adjacent sources and initially verified state. Initial verification checks
+source declarations as well as loaded function bodies and evaluated defaults,
+rejecting stale bytecode whose defaults disagree with source. Changes to the
+reviewed helpers require reviewing guard coverage and updating release tests.
+These are consistency checks in a trusted Python
+process, not protection against arbitrary concurrent code modification.
+Changes to the selector file conservatively invalidate reuse, including edits
+outside the selector functions. For an older checkpoint, use a separately
+verified original frozen workflow with its matching runtime, or start a new
+run directory; missing historical selector identity cannot be reconstructed
+or silently migrated.
+
+The `execution-role-v3` policy records the caller's scikit-learn configuration
+and NumPy floating-point error modes for the coordinator and fold workers.
+Resume requires matching settings. Checkpointing requires the default
+NumPy error handler (`np.geterrcall() is None`), because a custom estimator
+can activate a handler whose state belongs to the caller.
+When Python promotes warnings to exceptions, the checkpoint also records the
+ordered filters that decide which warnings raise. Filters used for this check
+must use warning categories accessible by their qualified module names and
+ordinary message and module patterns. Configure matching promotion rules in
+each worker process, or use `jobs=1` for filters installed only in the caller.
+Changing the recorded rules requires a new run directory, even for a fully
+completed search. With no promotion rules, ordinary warning display settings
+can change between sessions.
+During checkpointed fitting and scoring, implicit joblib requests use one job
+in both serial and dispatched folds. With NumPy's default error modes, an
+estimator can explicitly request threads, for example with `OvOClassifier(n_jobs=2)`.
+When NumPy error modes differ from their defaults, ordinary delegated joblib
+calls execute on the fold's thread so a kernel observes the same modes as the
+estimator that called it. An enclosing sequential or custom backend, an
+already nested caller, or a custom registration for joblib's named
+`threading` backend also keeps inner joblib work sequential. The checkpoint records which
+inner backend was selected and checks it on resume. With the threading backend
+it also binds joblib's visible CPU count, which controls relative requests such
+as `n_jobs=-1`. Each executing fold checks that count before and after model
+work. Estimators that explicitly
+choose another backend or create private pools control their own workers.
+Runs recorded with the earlier policy can be continued with their original source.
+The policy separates common source/library identity, the
 exact CV-worker runtime saved in the checkpoint, and the full coordinator
 runtime recorded for each invocation. Runtime artifact paths are resolved to
 physical files with content and raw-path checks. Alternate spellings of the
@@ -1474,15 +1720,14 @@ Its `max_iter` is required; `top_k` defaults to three. Omit
 
 ### Multiple CV seeds
 
-The tuning examples use one ensemble sampling seed by default. To compare
-candidates over several prescribed draws, pass `--cv-seeds 42 43 44` to any
-of the three commands. The folds stay fixed, and every candidate uses the
-same ordered seed list and numerical budgets. Seeds must be distinct integers
-from 0 through 4294967295. Average the seed accuracies
-within each fold, then average those fold scores for candidate selection.
-Seeds are repetitions of a candidate, not hyperparameters to select. A
-candidate is eligible only when every required seed and fold has a finite
-score. Unexpected failures still stop the run.
+The three tuning commands use ensemble seed 42 by default. To measure
+variation from ensemble sampling alone, hold the ordered training rows,
+validation rows and parameters fixed and vary `--cv-seeds`, for example
+`--cv-seeds 42 43 44`. Each candidate uses the same ordered seed list and
+folds. Seeds must be distinct integers from 0 through 4294967295. Selection
+averages seed accuracies within each fold, then averages the fold scores.
+A single ineligible draw excludes the candidate, so additional seeds can
+expose a failure missed by the first draw. Unexpected failures stop the run.
 
 `--max-candidates` continues to count parameter sets. With `S` seeds and `F`
 folds, each candidate requires `S * F` ensemble fits before reuse. Seeds
@@ -1496,7 +1741,7 @@ Each completed fold and seed has its own checkpoint, score and diagnostics.
 Interrupted work resumes at that level; a partial collection cannot enter
 candidate ranking. Equivalent-ratio reuse, when enabled, requires the same
 seed as well as the other existing identity checks. The ordered CV seed list
-and final-refit seed are part of the saved policy. Changing either requires
+and effective final-refit seed are part of the saved policy. Changing either requires
 a fresh output directory.
 
 After selection, the workflow fits once on all training rows using a
@@ -1504,6 +1749,15 @@ separately prescribed seed. `--refit-seed` requires `--cv-seeds`; when omitted,
 the final fit retains the estimator's configured seed, 42 in the commands.
 It does not choose the best-performing CV seed or combine the fitted models.
 The effective final seed is recorded before fitting.
+
+On an unfinished run, omitting `--refit-seed` and explicitly supplying the
+estimator's configured seed are interchangeable for resume. For example, if
+the first command omits the flag and the resume command supplies
+`--refit-seed 42`, both use 42. In `eligibility-summary.json`,
+`sampling.final_refit.policy` records the resume command's choice as
+`explicit_refit_seed`. Omitting the flag on resume records
+`original_estimator_seed`. Replaying a completed run restores the policy
+saved when the run completed.
 
 The Python example API accepts
 `run_adaptive_search(..., cv_seeds=[42, 43, 44], refit_seed=42)`. It identifies

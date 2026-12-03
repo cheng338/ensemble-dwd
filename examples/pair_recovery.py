@@ -6,6 +6,7 @@ existing task lease and generation token own all access and reclamation.
 from copy import deepcopy
 import math
 from pathlib import Path
+import re
 
 import numpy as np
 from sklearn.base import BaseEstimator
@@ -14,6 +15,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import check_is_fitted
 
 from dwd.gen_kern_dwd import KernGDWD
+from dwd.kernel_state import dense_training_basis_matches_v1, kernel_fit_comparison_sha256_v1
 from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
 from ensemble_dwd.multiclass import _fit_pair
 from search_support import CandidateEvaluator, data_fingerprint, json_safe
@@ -22,6 +24,7 @@ import _pair_store
 from mnist_preprocessing import UnitPixelScaler
 
 POLICY = 'completed-pair-v1'
+KERNEL_COMPARISON = 'kernel-fit-comparison-sha256-v1'
 
 
 def checkpoint():
@@ -44,6 +47,14 @@ VOLATILE_TIMERS = frozenset(('seconds', 'elapsed_seconds', 'setup_seconds', 'opt
 
 
 def snapshot(value):
+    if type(value) is KernGDWD:
+        try:
+            fingerprint = kernel_fit_comparison_sha256_v1(value)
+        except ValueError as error:
+            raise StoreMismatch('Unsupported DWD mathematical state') from error
+        if type(fingerprint) is not str or re.fullmatch('[0-9a-f]{64}', fingerprint) is None:
+            raise StoreMismatch('Invalid DWD fitted-state comparison digest')
+        return {'class': 'dwd.gen_kern_dwd.KernGDWD', KERNEL_COMPARISON: fingerprint}
     if isinstance(value, np.ndarray):
         if value.dtype.hasobject:
             raise StoreMismatch('Object array is outside the comparison contract')
@@ -71,7 +82,8 @@ def validate_model(model, estimator, X, y):
     if not np.array_equal(model.classes_, np.unique(y)) or model.n_features_in_ != X.shape[1]:
         raise StoreMismatch('Restored model classes or feature count mismatch')
     if type(model) is KernGDWD:
-        if not np.array_equal(model._Xfit, X) or model.dual_coef_.shape != (1, len(X)) or model.intercept_.shape != (1,):
+        if (dense_training_basis_matches_v1(model, X) is not True
+                or model.dual_coef_.shape != (1, len(X)) or model.intercept_.shape != (1,)):
             raise StoreMismatch('Restored DWD training state mismatch')
         if not np.isfinite(model.dual_coef_).all() or not np.isfinite(model.intercept_).all():
             raise StoreMismatch('Nonfinite restored DWD coefficients')
@@ -115,12 +127,14 @@ def normalize_config(enabled, max_bytes):
     if Path(_pair_store.__file__).resolve() != expected_store:
         raise cp.CheckpointError('Pair storage loaded outside the example source directory')
     paths = [Path(__file__).absolute(), expected_store, cp._preprocessing_source()]
-    return {'policy': POLICY, 'max_bytes': max_bytes,
+    return {'policy': POLICY, 'kernel_comparison': KERNEL_COMPARISON, 'max_bytes': max_bytes,
             'source_hashes': {str(path): cp._file_hash(path) for path in paths}}
 
 
 def check_source_hashes(config):
     cp = checkpoint()
+    if config.get('kernel_comparison') != KERNEL_COMPARISON:
+        raise cp.CheckpointError('Pair-recovery comparison schema differs from this runtime')
     cp._preprocessing_source()
     if Path(_pair_store.__file__).resolve() != Path(__file__).with_name('_pair_store.py').resolve():
         raise cp.CheckpointError('Pair storage source origin changed')

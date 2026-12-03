@@ -16,14 +16,12 @@ import numpy as np
 from sklearn.base import BaseEstimator, clone
 from sklearn.exceptions import NotFittedError
 from sklearn.metrics import accuracy_score
-from sklearn.utils.validation import check_consistent_length, column_or_1d
 
-from dwd._validation import (
-    ExactLabelClassifierMixin, _COMPARISONS, _TEXT_TYPES, _SparseTextObservations, _all_sparse_text,
-    _comparison_labels, _infer_label_sequence, _integral_id_kind, _label_source_and_target,
-    _passive_scalar, _sequence_kind, _sequence_representation, _sequence_source, _string_sequence_target,
-    exact_label_matches,
+from dwd.label_reporting import (
+    has_sparse_text_domain,
+    snapshot_classification_target as preserve_text_sequence, text_label_base,
 )
+from dwd.labels import ExactLabelClassifierMixin, classification_accuracy_targets, label_accuracy_score
 from ensemble_dwd import IneligibleSelectionError, IneligibleSubsetError
 from ensemble_dwd._failure_context import failure_context
 from ensemble_dwd._validation import _label_value
@@ -165,20 +163,13 @@ class _UnavailableLabelIdentity(ValueError):
 def _object_label_identity(value):
     """Encode a scalar's type and complete value for durable paired scoring."""
     cls = type(value)
-    if isinstance(value, (str, bytes)):
-        if id(cls) not in _TEXT_TYPES:
-            # Comparing against a NumPy scalar can dispatch a ufunc or consult
-            # array priority. Python bytes subclasses can also supply the number
-            # for this comparison. Reading the base payload never needs display hooks.
-            fields = (*_COMPARISONS, '__array_ufunc__', '__array_priority__', '__getattr__', '__getattribute__')
-            if isinstance(value, bytes) and not isinstance(value, np.bytes_):
-                fields += ('__int__', '__index__', '__float__', '__complex__')
-            if not _passive_scalar(value, _TEXT_TYPES, fields, None):
-                raise _UnavailableLabelIdentity('Cannot fingerprint object label of type ' + cls.__qualname__)
-        payload = (bytes.__getitem__(value, slice(None)).hex() if isinstance(value, bytes)
+    if issubclass(cls, (str, bytes)):
+        base = text_label_base(value)
+        if base is None:
+            raise _UnavailableLabelIdentity('Cannot fingerprint object label of type ' + cls.__qualname__)
+        payload = (bytes.__getitem__(value, slice(None)).hex() if base is bytes or base is np.bytes_
                    else str.__getitem__(value, slice(None)))
-        if id(cls) not in _TEXT_TYPES:
-            base = next(t for t in type.__getattribute__(cls, '__mro__') if id(t) in _TEXT_TYPES)
+        if cls is not base:
             payload = [base.__module__, base.__qualname__, payload]
     elif cls is bytearray:
         payload = value.hex()
@@ -192,7 +183,7 @@ def _object_label_identity(value):
         payload = [hex(value.numerator), hex(value.denominator)]
     elif cls is Decimal:
         payload = value.as_tuple()
-    elif (isinstance(value, np.generic) and cls is np.generic.dtype.__get__(value).type
+    elif (issubclass(cls, np.generic) and cls is np.generic.dtype.__get__(value).type
           and value.dtype.kind in 'biuf'):
         if value.dtype.kind == 'f':
             # Retain extended precision and avoid hashing longdouble's native padding.
@@ -208,7 +199,7 @@ def _object_label_identity(value):
 def _label_identity(value, parents):
     """Encode supported object labels without calling user serialization hooks."""
     cls = type(value)
-    if isinstance(value, np.ndarray):
+    if issubclass(cls, np.ndarray):
         base = np.ndarray
         array = np.asarray(value)
         dtype = array.dtype
@@ -232,8 +223,8 @@ def _label_identity(value, parents):
         base = UserList
         header = ['UserList']
         items = (value.data,)
-    elif isinstance(value, (list, tuple)):
-        base = list if isinstance(value, list) else tuple
+    elif issubclass(cls, (list, tuple)):
+        base = list if issubclass(cls, list) else tuple
         header = [base.__name__]
         items = base.__iter__(value)
     else:
@@ -301,7 +292,7 @@ def array_fingerprint(values, *, labels=False):
     if array.dtype.hasobject:
         # Object pointers are not stable data identities. Serialize values for
         # hashing only; the record contains the resulting digest, not the data.
-        sparse_text = isinstance(values, _SparseTextObservations)
+        sparse_text = has_sparse_text_domain(values)
         if native_strings:
             payload = _native_string_identity(array)
         elif sparse_text:
@@ -321,62 +312,6 @@ def array_fingerprint(values, *, labels=False):
         contiguous = np.ascontiguousarray(array)
         digest.update(memoryview(contiguous).cast('B'))
     return {**identity, 'sha256': digest.hexdigest()}
-
-
-def preserve_text_sequence(y, *, mode='observations'):
-    """Capture label values before a workflow copies, fingerprints or scores them."""
-    if isinstance(y, np.ndarray):
-        if isinstance(y, _SparseTextObservations) and mode != 'observations':
-            return _label_source_and_target(y, mode)[1]
-        return y
-    pd = sys.modules.get('pandas')
-    if pd is not None and isinstance(y, (pd.Series, pd.Index, pd.DataFrame, pd.api.extensions.ExtensionArray)):
-        # Default pandas densification can round sparse integers or stringify
-        # their stored values beside a text fill. Use the estimator's projection.
-        _, target = _label_source_and_target(y, mode)
-        return target if isinstance(target, np.ndarray) else np.asarray(target)
-    kind = _sequence_kind(y)
-    if kind is not None:
-        # A sequence can supply its own array representation or provide rows by
-        # iteration. Snapshot the selected representation before dtype inference.
-        y = _sequence_representation(y, indexed=kind == 'indexed')
-    else:
-        # The estimator also honors array-only providers.
-        y, _ = _label_source_and_target(y, 'normalize')
-    if isinstance(y, (list, tuple)):
-        y, _ = _sequence_source(y)
-        inferred = _infer_label_sequence(y)
-        if inferred.dtype.kind in 'UT':
-            return _string_sequence_target(y, inferred)
-    return y
-
-
-def _scoring_targets(actual, predicted):
-    actual = preserve_text_sequence(actual, mode='score')
-    predicted = preserve_text_sequence(predicted, mode='score')
-    left, right = np.asarray(actual), np.asarray(predicted)
-    sparse_text = isinstance(actual, _SparseTextObservations) and (
-        right.dtype.kind in 'UST' or _integral_id_kind(right)
-        or right.dtype.kind == 'O' and _all_sparse_text(right.flat, 'score'))
-    # A common floating dtype can round an integer before sklearn compares
-    # the two columns. Only discrete, finite numeric targets use exact matches.
-    wide_ids = ((left.dtype.kind in 'iu' and left.dtype.itemsize == 8 and right.dtype.kind == 'f')
-                or (right.dtype.kind in 'iu' and right.dtype.itemsize == 8 and left.dtype.kind == 'f'))
-    if sparse_text or wide_ids and _integral_id_kind(left) and _integral_id_kind(right):
-        left, right = (column_or_1d(np.asarray(v, dtype=object) if isinstance(v, (list, tuple)) else v)
-                       for v in (actual, predicted))
-        check_consistent_length(left, right)
-        matches = exact_label_matches(left, right, value_source=actual, label_source=predicted)
-        return np.ones_like(matches), matches
-    if isinstance(actual, np.ndarray):
-        actual = _comparison_labels(actual)
-    if isinstance(predicted, np.ndarray):
-        predicted = _comparison_labels(predicted)
-    return actual, predicted
-
-
-def label_accuracy_score(actual, predicted):
-    return accuracy_score(*_scoring_targets(actual, predicted))
 
 
 def data_fingerprint(X, y, *, required=True):
@@ -418,11 +353,17 @@ def exception_message(error, *, catch=Exception):
         return 'Error message could not be formatted'
 
 
+class NoFullyEligibleCandidateError(ValueError):
+    """The completed search has no candidate eligible for ranking."""
+
+
 def exception_details(error):
     if isinstance(error, IneligibleSubsetError):
         category = 'ineligible_subset'
     elif isinstance(error, IneligibleSelectionError):
         category = 'ineligible_selection'
+    elif isinstance(error, NoFullyEligibleCandidateError):
+        category = 'no_fully_eligible_candidate'
     elif isinstance(error, MemoryError):
         category = 'memory_error'
     elif isinstance(error, FloatingPointError):
@@ -552,7 +493,7 @@ def eligible_accuracy(estimator, X, y):
         raise RuntimeError('The candidate has no eligible fitted model.')
     predictions = estimator.predict(X)
     try:
-        y, predictions = _scoring_targets(y, predictions)
+        y, predictions = classification_accuracy_targets(y, predictions)
         score = float(accuracy_score(y, predictions))
         actual, predicted = np.asarray(y), np.asarray(predictions)
         if actual.ndim == predicted.ndim == 1 and actual.shape == predicted.shape and len(actual):

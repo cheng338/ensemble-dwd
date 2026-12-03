@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -77,7 +77,12 @@ def tiny_runtime(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(checkpoint.importlib, 'import_module', import_module)
     monkeypatch.setattr(checkpoint.importlib.metadata, 'distribution', lambda unused: distribution)
-    monkeypatch.setattr(cache_identity, '_package_identity', lambda: {'native': 'synthetic-fixture'})
+    observation = (None, False, ())
+    provider = ModuleType('dwd.runtime')
+    provider.residual_runtime_observation_v1 = lambda: observation
+    monkeypatch.setitem(sys.modules, 'dwd.runtime', provider)
+    monkeypatch.setattr(cache_identity, '_package_identity',
+                        lambda **kw: ({'native': 'synthetic-fixture'}, observation))
     monkeypatch.setattr(checkpoint, 'ThreadpoolController',
                         lambda: SimpleNamespace(info=lambda: deepcopy(pools)))
     monkeypatch.setattr(checkpoint.np, 'dot', lambda *args, **kwargs: None)
@@ -89,13 +94,14 @@ def assert_coordinator_refuses(frozen, temporary_parent):
     # Supply the new, valid session authority so the existing runtime-drift
     # assertion reaches the actual full-P comparison, not a missing-attribute fault.
     runtime = checkpoint._stable(frozen)
-    identity = {'runtime': runtime}
+    identity = {'runtime': runtime, 'fold_joblib': {'backend': 'sequential'}}
     identity_hash = checkpoint._digest(identity)
     token = '1' * 32
     session_path = temporary_parent / 'synthetic-coordinator-session.json'
     session = dict(identity_sha256=identity_hash, owner_token=token,
+                   fold_joblib=identity['fold_joblib'],
                    runtime=runtime, execution_runtime_sha256=checkpoint._digest(runtime),
-                   policy='execution-role-v1')
+                   policy=checkpoint._RUNTIME_ROLE_POLICY)
     checkpoint._write_receipt(session_path, session)
     subject = SimpleNamespace(identity=identity, identity_sha256=identity_hash,
                               pair_recovery=False, _pair_recovery_config=None,
@@ -103,6 +109,35 @@ def assert_coordinator_refuses(frozen, temporary_parent):
                               _runtime_session=session, _runtime_session_path=session_path)
     with pytest.raises(checkpoint.CheckpointError, match='Coordinator runtime changed'):
         checkpoint.CheckpointedCV._check_runtime(subject)
+
+
+def test_shallow_runtime_guard_detects_equal_looking_replacement(tiny_runtime, monkeypatch):
+    import ensemble_dwd._cache_identity as cache_identity
+
+    class Token:
+        def __eq__(self, other):
+            return True
+
+    origin = str(tiny_runtime.binary)
+    observed = (origin, True, (Token(),))
+    monkeypatch.setattr(cache_identity, '_residual_observation', lambda: observed)
+    monkeypatch.setattr(cache_identity, '_package_identity',
+                        lambda **kw: ({'native': 'fixture'}, observed))
+    checkpoint.runtime_fingerprint()
+    observed = (origin, True, (Token(),))
+    with pytest.raises(checkpoint.CheckpointError, match='accelerator'):
+        checkpoint.runtime_fingerprint(check_inventory=False)
+
+
+def test_malformed_observation_after_checkpoint_anchor_refuses_shallow_check(tiny_runtime, monkeypatch):
+    from ensemble_dwd._cache_identity import _CacheIdentityError
+
+    checkpoint.runtime_fingerprint()
+    monkeypatch.setattr(sys.modules['dwd.runtime'], 'residual_runtime_observation_v1',
+                        lambda: (None, 'False', ()))
+    with pytest.raises(checkpoint.CheckpointError, match='malformed') as caught:
+        checkpoint.runtime_fingerprint(check_inventory=False)
+    assert isinstance(caught.value.__cause__, _CacheIdentityError)
 
 
 def test_genuine_alias_is_one_identity_and_cached_read_keeps_live_stat(tmp_path, monkeypatch):
