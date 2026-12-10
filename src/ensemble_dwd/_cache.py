@@ -24,6 +24,7 @@ from threadpoolctl import threadpool_info
 import dwd
 
 from ._cache_identity import _CacheIdentityError, _package_identity
+from ._pair_warnings import effective_filters
 from ._external_identity import _external_native_identity, _invalidate_external_identity
 
 
@@ -138,12 +139,9 @@ def _runtime_provenance(factory):
             "active NumPy call/log error handler is not persistently cacheable")
     # A cache hit would skip warnings that a fresh base fit promotes to errors.
     # Context-aware Python keeps a catch_warnings filter list in the caller's context.
-    filters = warnings.filters
-    if getattr(sys.flags, "context_aware_warnings", False):
-        current_filters = getattr(warnings, "_get_filters", None)
-        if current_filters is None:
-            raise _CacheIdentityError("cannot identify the calling context's warning filters")
-        filters = current_filters()
+    filters = effective_filters()
+    if filters is None:
+        raise _CacheIdentityError("cannot identify the calling context's warning filters")
     if warnings.defaultaction == "error" or any(rule[0] == "error" for rule in filters):
         raise _CacheIdentityError("Python warning policy can promote warnings to errors")
     _initialize_numerical_runtime()

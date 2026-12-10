@@ -119,7 +119,7 @@ def test_removed_auto_grid_is_rejected_not_silently_resolved(monkeypatch, route)
                      n_jobs=1, refit=False, error_score='raise').fit(X, labels)
 
 
-def test_cache_identity_uses_concrete_requested_and_resolved_values(monkeypatch, tmp_path):
+def test_cache_identity_uses_concrete_affine_policy(monkeypatch, tmp_path):
     # A cache-key unit contract: no base fit, cache file, or numerical result is
     # produced here. Existing tests separately exercise real cold/warm reuse.
     keys = []
@@ -141,10 +141,10 @@ def test_cache_identity_uses_concrete_requested_and_resolved_values(monkeypatch,
         assert (hit, key, status) == (True, 'test-only-key', 'hit')
         expected = 'joint' if requested is None else requested
         assert keys[-1]['affine_computation'] == expected
-        assert keys[-1]['affine_computation_resolved'] == expected
+        assert keys[-1]['kernel_kws'] == {'gamma': .25}
     assert keys[0] == keys[1]
     changed = {name for name in keys[1] if keys[1][name] != keys[2][name]}
-    assert changed == {'affine_computation', 'affine_computation_resolved'}
+    assert changed == {'affine_computation'}
 
 
 @pytest.mark.parametrize('route', ['direct', 'pipeline'])

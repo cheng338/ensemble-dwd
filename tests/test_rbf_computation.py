@@ -34,19 +34,14 @@ class RBFComputationTests(unittest.TestCase):
             self.assertEqual(learner.kernel_computation_, 'direct_v1')
             self.assertEqual(learner.kernel_kws, {'gamma': model.gamma_})
 
-    def test_standard_omits_the_new_keyword_for_older_dependencies(self):
-        def older_constructor(**parameters):
-            if 'rbf_computation' in parameters:
-                raise TypeError("unexpected keyword argument 'rbf_computation'")
-            return KernGDWD(**parameters)
-
+    def test_standard_rbf_computation_reaches_every_learner(self):
         model = self.model()
         self.assertEqual(model.rbf_computation, 'standard')
-        with patch('ensemble_dwd.estimator.KernGDWD', side_effect=older_constructor) as construct:
+        with patch('ensemble_dwd.estimator.KernGDWD', wraps=KernGDWD) as construct:
             model.fit(self.X, self.y)
         self.assertEqual(construct.call_count, model.M + 1)
         for call in construct.call_args_list:
-            self.assertNotIn('rbf_computation', call.kwargs)
+            self.assertEqual(call.kwargs['rbf_computation'], 'standard')
         for learner in [*model.estimators_, model.final_estimator_]:
             self.assertIn(learner.kernel_computation_, (
                 'sklearn', 'norm_sum', 'guarded_sklearn_rel_v1', 'guarded_norm_sum_rel_v1',

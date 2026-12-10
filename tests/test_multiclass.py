@@ -408,6 +408,10 @@ class MulticlassContractTests(unittest.TestCase):
     def test_memmap_transport_only_copies_private_process_arguments(self):
         from ensemble_dwd.multiclass import _pair_worker_inputs
 
+        def prepare(X, y, n_jobs):
+            with joblib.Parallel(n_jobs=n_jobs) as parallel:
+                return _pair_worker_inputs(X, y, parallel._backend)
+
         reference = self.X.astype(np.float64)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "features.npy"
@@ -417,11 +421,11 @@ class MulticlassContractTests(unittest.TestCase):
                     backing = np.load(path, mmap_mode=mode)
                     for same_order in (backing, np.asarray(backing), backing[::2],
                                        backing[:1], reference, reference.T):
-                        X, y, transpose = _pair_worker_inputs(same_order, self.y, None)
+                        X, y, transpose = prepare(same_order, self.y, None)
                         self.assertIs(X, same_order)
                         self.assertIs(y, self.y)
                         self.assertFalse(transpose)
-                    X, y, transpose = _pair_worker_inputs(np.asarray(backing).T, self.y, None)
+                    X, y, transpose = prepare(np.asarray(backing).T, self.y, None)
                     self.assertTrue(transpose)
                     self.assertTrue(np.shares_memory(X, backing))
                     assert_array_equal(X, backing)
@@ -432,7 +436,7 @@ class MulticlassContractTests(unittest.TestCase):
             X, y = np.asarray(private).T, private[:, 0]
             for backend, jobs in (("loky", 1), ("threading", None)):
                 with joblib.parallel_config(backend=backend, n_jobs=2):
-                    worker_X, worker_y, transpose = _pair_worker_inputs(X, y, jobs)
+                    worker_X, worker_y, transpose = prepare(X, y, jobs)
                     self.assertIs(worker_X, X)
                     self.assertIs(worker_y, y)
                     self.assertFalse(transpose)
@@ -445,7 +449,7 @@ class MulticlassContractTests(unittest.TestCase):
         owner = ArrayOwner()
         owner.base = owner
         array = np.asarray(owner)
-        X, y, transpose = _pair_worker_inputs(array, self.y, 2)
+        X, y, transpose = prepare(array, self.y, 2)
         self.assertIs(X, array)
         self.assertIs(y, self.y)
         self.assertFalse(transpose)
@@ -592,7 +596,9 @@ class MulticlassBinaryEnsembleTests(unittest.TestCase):
                     self.assertEqual(learner.params[parameter], getattr(base, parameter))
 
     def test_selection_ratio_change_reuses_each_pairs_cached_bases(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
+            # Cache reuse requires a policy under which base fits may be skipped.
+            warnings.resetwarnings()
             base = EnsembleKernelDWD(M=2, theta=0.5, sv_selection_ratio=1.0,
                                      gamma=0.01, random_state=17, cache_dir=directory)
             with patch("ensemble_dwd.estimator.KernGDWD", ZeroMarginDWD):

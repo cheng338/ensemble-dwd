@@ -14,13 +14,15 @@ import numpy as np
 from sklearn.base import clone
 from threadpoolctl import threadpool_limits
 
+import checkpoint_admission
 import cv_checkpoint as checkpoint_module
 import evaluation_reporting
 import phase_threads
 import work_reporting
-from search_support import (_resolved_public_path, data_fingerprint, exception_message,
-                            json_safe, label_accuracy_score as accuracy_score, preserve_text_sequence,
-                            write_json_atomic)
+from search_support import (_resolved_public_path, FeatureMatrix, checkpoint_input,
+                            checkpoint_data_fingerprint as data_fingerprint, exception_message,
+                            feature_names, feature_view, json_safe, label_accuracy_score as accuracy_score,
+                            own_held_out_data, owned_data_array, preserve_text_sequence, write_json_atomic)
 
 
 _HANDOFF_SCHEMA = 'accepted-final-handoff-role-v3'
@@ -53,9 +55,12 @@ def _sources():
     return {
         'workflow_sha256': checkpoint_module._file_hash(
             Path(__file__).with_name('adaptive_search.py')),
+        'planner_choices_sha256': checkpoint_module._file_hash(
+            Path(__file__).with_name('planner_choices.py')),
         'final_thread_policy_sha256': checkpoint_module._file_hash(phase_threads.__file__),
         'final_recovery_sha256': checkpoint_module._file_hash(__file__),
         'checkpoint_sha256': checkpoint_module._file_hash(checkpoint_module.__file__),
+        'frozen_admission_sha256': checkpoint_module._file_hash(checkpoint_admission.__file__),
         'reporting_sha256': {
             'evaluation_reporting.py': checkpoint_module._file_hash(evaluation_reporting.__file__),
             'work_reporting.py': checkpoint_module._file_hash(work_reporting.__file__),
@@ -66,7 +71,7 @@ def _sources():
 def _check_sources(parent, sources):
     if not _same(sources, _sources()):
         _error('Final recovery source identity changed')
-    for key in ('workflow_sha256', 'final_thread_policy_sha256', 'final_recovery_sha256',
+    for key in ('workflow_sha256', 'planner_choices_sha256', 'frozen_admission_sha256', 'final_thread_policy_sha256', 'final_recovery_sha256',
                 'reporting_sha256'):
         if not _same(_tagged_item(parent['provenance'], key),
                      checkpoint_module._stable(sources[key])):
@@ -147,12 +152,22 @@ def _handoff(folder, parent, parent_digest):
             or not _same(value.get('training'), parent['data'])):
         _error('Invalid accepted final-selection handoff')
     _check_sources(parent, value.get('sources'))
+    _check_selection_scores(parent, value.get('selection_score_names'))
     parent_data = _tagged_item(parent['provenance'], 'data')
     held_out_identity = value.get('held_out_identity')
     if (not _same(_tagged_item(parent_data, 'held_out'), held_out_identity)
             or not _held_out_matches_identity(value.get('held_out'), held_out_identity)):
         _error('Handoff held-out identity differs from its parent')
     return value, checkpoint_module._digest(value)
+
+
+def _check_selection_scores(parent, names):
+    # The final model alone cannot describe the scoring rules of losing
+    # branches. Compare those live rules with the accepted grid's receipt.
+    if names:
+        current = checkpoint_admission.resolve_named_scores(names)
+        if not _same(checkpoint_module._stable(current), _tagged_item(parent['provenance'], 'named_scores')):
+            _error('The nested scoring rules differ from the accepted final selection')
 
 
 def _barrier(folder):
@@ -174,6 +189,40 @@ def assert_normal_final_allowed(checkpoint):
         _error('An explicit final-only attempt exists; ordinary resume cannot ignore it')
 
 
+def clone_selected_final_model(clone_function, template, parameters=None, *, original_risks=()):
+    """Apply frozen child replacements before a final sklearn clone can discard their fit."""
+    grid = None if parameters is None else {name: [value] for name, value in parameters.items()}
+    checkpoint_admission.check_frozen_policy(template, grid)
+    owned = checkpoint_module._snapshot_inputs(template)
+    if parameters is not None and owned is template and checkpoint_module._snapshot_inputs(parameters) is parameters:
+        model, may_share = phase_threads.clone_final_model(clone_function, template, parameters,
+                                                           original_risks=original_risks)
+        checkpoint_admission.check_frozen_policy(model)
+        try:
+            checkpoint_module.checkpoint_frozen.check_bound_wrappers(model)
+        except checkpoint_module.checkpoint_frozen.FrozenCheckpointError as exc:
+            _error(str(exc))
+        return model, may_share
+    configured = owned
+    if parameters is not None:
+        configured, _ = checkpoint_module._configured_candidate(owned, parameters, owned is not template)
+    # Refresh ordinary trainable components and clone each private frozen
+    # predictor from the same immutable state used to rank the candidate.
+    risks = original_risks if parameters is None else ()
+    frozen = checkpoint_module.checkpoint_frozen
+    custom = frozen.has_custom_frozen_clone(configured)
+    try:
+        with frozen.candidate_clones(for_fit=True):
+            template = frozen.fit_clone_template(configured) if custom else configured
+            model, may_share = phase_threads.clone_final_model(clone_function, template, original_risks=risks)
+        checkpoint_admission.check_frozen_policy(model)
+        if custom:
+            frozen._check_clone_graph(model, checkpoint_module._stable(configured), private=True, for_fit=True)
+    except frozen.FrozenCheckpointError as exc:
+        _error(str(exc))
+    return model, may_share
+
+
 def publish_final_handoff(checkpoint, model, X_test, y_test, selection, review, *, source_may_share=False):
     """Commit the accepted branch's exact configured model, before any fit.
 
@@ -189,6 +238,7 @@ def publish_final_handoff(checkpoint, model, X_test, y_test, selection, review, 
     _completed_parent(checkpoint.folder, digest)
     sources = _sources()
     _check_sources(parent, sources)
+    checkpoint_admission.check_frozen_policy(model)
     checkpoint.check_runtime()
     checkpoint_module._require_execution_compatible(parent['runtime'], checkpoint.runtime)
     checkpoint_module.check_selection_state()
@@ -198,6 +248,7 @@ def publish_final_handoff(checkpoint, model, X_test, y_test, selection, review, 
         _error('A prospective accepted, unscored selection is required')
     if not isinstance(selection, dict) or not isinstance(selection.get('parameters'), dict):
         _error('A selected parameter mapping is required')
+    checkpoint_admission.check_guarded_provenance(checkpoint.estimator, checkpoint.provenance)
     if not _same(checkpoint_module._stable(checkpoint.provenance), parent['provenance']):
         _error('Active workflow provenance changed')
     if not _same(checkpoint_module._stable(checkpoint.estimator), parent['estimator']):
@@ -219,10 +270,12 @@ def publish_final_handoff(checkpoint, model, X_test, y_test, selection, review, 
                 or selection.get('cv_seeds') != list(checkpoint.cv_seeds)):
             _error('Final sampling seed differs from the accepted selection')
         parameters[checkpoint.seed_parameter] = sampling['refit_seed']
-    expected, expected_may_share = phase_threads.clone_final_model(
+    expected, expected_may_share = clone_selected_final_model(
         clone, checkpoint.estimator, parameters,
         original_risks=checkpoint.provenance['settings'].get('clone_risk_paths', ()))
     source_may_share = source_may_share or expected_may_share
+    score_names = list(checkpoint.provenance.get('named_scores', ()))
+    _check_selection_scores(parent, score_names)
     selected_identity = checkpoint_module._stable(expected)
     expected_resources = phase_threads.configure_final_model(expected, source_may_share=source_may_share)
     model_identity = checkpoint_module._stable(model)
@@ -238,7 +291,9 @@ def publish_final_handoff(checkpoint, model, X_test, y_test, selection, review, 
         'training': parent['data'], 'held_out': held_out,
         'held_out_identity': held_out_identity,
         'selected_estimator': selected_identity, 'final_estimator': model_identity,
-        'selection_identity': checkpoint_module._stable(selection),
+        'selection_score_names': score_names,
+        'selection_identity': checkpoint_module._stable({
+            **selection, 'parameters': checkpoint_module._frozen_receipt_parameters(expected, selection['parameters'])}),
         'review_identity': checkpoint_module._stable(review),
         'selection': json_safe(selection), 'review': json_safe(review),
         'original_final_native_threads': checkpoint.provenance['settings']['final_native_threads'],
@@ -281,15 +336,13 @@ def reserve_normal_scoring(checkpoint):
 
 
 def _own_data(X_train, y_train, X_test, y_test):
-    arrays = tuple(np.array(value, copy=True) for value in
-                   (X_train, preserve_text_sequence(y_train), X_test, preserve_text_sequence(y_test)))
-    for X, y in (arrays[:2], arrays[2:]):
-        if (X.ndim != 2 or y.ndim != 1 or len(X) != len(y)
-                or X.dtype.hasobject or y.dtype.hasobject):
-            _error('Final recovery requires dense numeric X and one-dimensional labels')
-    for value in arrays:
-        value.setflags(write=False)
-    return arrays
+    X = FeatureMatrix(X_train)
+    y = owned_data_array(preserve_text_sequence(checkpoint_input(y_train, 'training labels')))
+    if y.ndim != 1 or len(X.values) != len(y) or y.dtype.hasobject:
+        _error('Final recovery requires dense numeric X and one-dimensional training labels')
+    y.setflags(write=False)
+    held_X, held_y = own_held_out_data(X_test, y_test, checkpointing=True)
+    return X.as_input(), y, held_X, held_y
 
 
 def _check_data(arrays, handoff):
@@ -326,7 +379,8 @@ def _failure(attempt_dir, identity, invocation, phase, error, runtime):
 
 def _optional_report(factory):
     try:
-        return factory()
+        # Match the adaptive completion receipt's lossless reporting of NumPy labels.
+        return json_safe(factory())
     except Exception as error:
         message = exception_message(error)
         try:
@@ -336,6 +390,7 @@ def _optional_report(factory):
         return {'reporting_error': message, 'coverage': 'unavailable'}
 
 
+@checkpoint_module.checkpoint_frozen.publish_frozen_outputs()
 def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
                       source_run, attempt_dir, *, final_native_threads, resume=False):
     """Fit the accepted final clone and score held-out data under its recorded policy.
@@ -346,6 +401,7 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
     A new named attempt may have different coordinator-only pools; its full
     runtime is then fixed for every execution of that attempt. Completed replay
     retains the historical runtime and returns metadata with model=None.
+    A newly fitted result supports adaptive_search.predict_adaptive_result(result, X).
     A scoring-start record
     without a committed result blocks automatic retries, including new paths.
     """
@@ -361,13 +417,19 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
     folder = source_io / 'cv-checkpoints'
     if not folder.is_dir() or not (folder / 'identity.json').is_file():
         _error('The source is not an existing checkpointed adaptive run')
-    model, caller_may_share = phase_threads.clone_final_model(clone, final_pipeline)
-    selected_identity = checkpoint_module._stable(model)
-    arrays = _own_data(X_train, y_train, X_test, y_test)
+    checkpoint_admission.check_frozen_policy(final_pipeline)
     with checkpoint_module._Lease(folder / 'session.lock'), threadpool_limits(limits=1):
         parent, parent_digest = _parent(folder)
+        if parent.get('frozen_policy') != 'guarded-v1':
+            _error('The source checkpoint predates the guarded frozen policy')
         _completed_parent(folder, parent_digest)
         handoff, handoff_digest = _handoff(folder, parent, parent_digest)
+        checkpoint_module.check_parameter_transport(final_pipeline)
+        model, caller_may_share = clone_selected_final_model(clone, final_pipeline)
+        checkpoint_module._check_legacy_rng_fit(model)
+        selected_identity = checkpoint_module._stable(model)
+        arrays = _own_data(X_train, y_train, X_test, y_test)
+        training_feature_names = feature_names(arrays[0])
         final_runtime = checkpoint_module._stable(_check_current(folder, parent, handoff, arrays))
         if not _same(selected_identity, handoff['selected_estimator']):
             _error('Supplied configured pipeline differs from the accepted final model')
@@ -439,6 +501,7 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
         elif output.exists():
             raise FileExistsError('Use a new final-attempt directory or explicit resume')
         _check_no_score(folder)
+        checkpoint_module._check_pipeline_cache(model)
         # A corrected request may use a different named attempt after the
         # preceding coordinator releases this same source lease. Prior attempt
         # registrations and failure receipts are never deleted or re-keyed.
@@ -457,11 +520,16 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
             started = None if 'timing_unavailable' in runtime_receipt else perf_counter()
             with phase_threads.timed_model_phase(), phase_threads.final_fit_threads(
                     requested, model, runtime_receipt, frozen_runtime=final_runtime):
+                training_view = feature_view(arrays[0], for_estimator=True)
                 pipeline_started = None if started is None else perf_counter()
-                model.fit(*arrays[:2])
+                with checkpoint_module.checkpoint_pipeline_cache.fit_context(
+                        model, final_runtime, requested) as fitted_inputs:
+                    model.fit(training_view, arrays[1])
                 pipeline_fit_seconds = None if pipeline_started is None else perf_counter() - pipeline_started
+                del training_view
             fit_seconds = None if started is None else perf_counter() - started
             management_seconds = None if started is None else fit_seconds - pipeline_fit_seconds
+            fitted_inputs.check_model(model)
             phase = 'final_diagnostics'
             _check_current(folder, parent, handoff, arrays, frozen_runtime=final_runtime)
             # This diagnostic extraction is strict in the original final path.
@@ -488,16 +556,19 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
             _immutable(output / 'refits' / (invocation + '.json'), refit)
             phase = 'held_out_scoring'
             _check_current(folder, parent, handoff, arrays, frozen_runtime=final_runtime)
-            claim = _reserve_score(folder, parent_digest, handoff_digest, actor)
+            test_view = feature_view(arrays[2], for_estimator=True)
             with phase_threads.timed_model_phase():
-                started = None if 'prediction_timing_unavailable' in runtime_receipt else perf_counter()
-                prediction = model.predict(arrays[2])
-                prediction_finished = perf_counter()
-                accuracy = float(accuracy_score(arrays[3], prediction))
+                with checkpoint_module.checkpoint_pipeline_cache.scoring_context(fitted_inputs):
+                    fitted_inputs.check_model(model)
+                    claim = _reserve_score(folder, parent_digest, handoff_digest, actor)
+                    started = None if 'prediction_timing_unavailable' in runtime_receipt else perf_counter()
+                    prediction = model.predict(test_view)
+                    prediction_finished = perf_counter()
+                    accuracy = float(accuracy_score(arrays[3], prediction))
                 scoring_finished = perf_counter()
             scoring_seconds = None if started is None else scoring_finished - started
             classification = _optional_report(
-                lambda: evaluation_reporting.classification_report(arrays[3], prediction))
+                lambda: evaluation_reporting.classification_report(arrays[3], prediction, expected_accuracy=accuracy))
             phase = 'completion_commit'
             _check_current(folder, parent, handoff, arrays, frozen_runtime=final_runtime)
             value = {
@@ -528,7 +599,8 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
                                   'identity_sha256': digest}, replace=True)
             except Exception:
                 pass
-            return {'model': model, 'resumed_completed': False, 'completed': value,
+            return {'model': model, 'checkpointing': True, 'training_feature_names': training_feature_names,
+                    'resumed_completed': False, 'completed': value,
                     'attempt_dir': attempt_dir, 'source_run': source_run}
         except BaseException as error:
             _failure(output, digest, invocation, phase, error, runtime_receipt)

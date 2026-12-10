@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 from joblib import hash as parameter_hash
@@ -222,6 +222,19 @@ class EquivalentFoldReuseTests(unittest.TestCase):
         return [(path, json.loads(path.read_text())['payload'])
                 for path in (self.base / name / 'cv-checkpoints' / 'folds').glob('*.json')]
 
+    def test_ratio_aliases_use_only_their_own_scaler_output_configuration(self):
+        grid = {'scale': [StandardScaler().set_output(transform=mode) for mode in ('default', 'pandas')],
+                'model__sv_selection_ratio': [.875, .9]}
+        with self.session(estimator=pipeline('svm')) as store:
+            summary = store.search(grid).checkpoint_summary_
+        self.assertEqual(summary['executed_folds'], 4)
+        self.assertEqual(summary['equivalent_reused_folds'], 4)
+        records = {r['task_sha256']: r for _, r in self.receipts()}
+        for row in records.values():
+            if 'equivalent_reuse' in row:
+                source = records[row['equivalent_reuse']['source_task_sha256']]
+                self.assertEqual(dict(row['parameters'][1])['scale'], dict(source['parameters'][1])['scale'])
+
     def assert_scores_equal(self, actual, expected):
         for name in ('params', 'mean_test_score', 'std_test_score', 'rank_test_score',
                      'split0_test_score', 'split1_test_score'):
@@ -434,6 +447,44 @@ class EquivalentFoldReuseTests(unittest.TestCase):
         self.assertEqual(totals['evaluations'], {
             'committed': 6, 'eligible': 6, 'ineligible': 0,
             'by_cause': {'ineligible_subset': 0, 'ineligible_selection': 0}})
+
+    def test_completed_search_skips_dispatch_and_keeps_runtime_checks(self):
+        grid = {'model__sv_selection_ratio': [.875, .88]}
+        for grouped in (False, True):
+            name = 'grouped' if grouped else 'ordinary'
+            settings = dict(estimator=pipeline('svm'), reuse_equivalent_folds=grouped)
+            with self.session(name, **settings) as store:
+                store.search({'model__sv_selection_ratio': [.875]})
+                # The second ratio still requires two new receipts. Grouped
+                # search can write them as aliases of the existing sources.
+                with patch.object(checkpoint, '_fit_fold', wraps=checkpoint._fit_fold) as fit:
+                    expected = store.search(grid)
+                self.assertEqual(fit.call_count, 0 if grouped else 2)
+                self.assertEqual(expected.checkpoint_summary_['new_folds'], 2)
+                self.assertEqual(expected.checkpoint_summary_['reused_folds'], 2)
+                if grouped:
+                    self.assertEqual(expected.checkpoint_summary_['equivalent_reused_folds'], 2)
+                folds = store.folder / 'folds'
+                saved = {path: path.read_bytes() for path in folds.glob('*.json')}
+                self.assertEqual(len(saved), 4)
+
+            for jobs in (1, 2):
+                with self.subTest(grouped=grouped, jobs=jobs), self.session(
+                        name, jobs=jobs, resume=True, **settings) as store:
+                    forbidden = Mock(side_effect=AssertionError('Completed folds reached dispatch'))
+                    with (patch.multiple(checkpoint, Parallel=forbidden, parallel_config=forbidden,
+                                         _capture_worker_config=forbidden),
+                          patch.object(checkpoint, 'threadpool_limits', wraps=checkpoint.threadpool_limits) as limits,
+                          patch.object(store, '_check_runtime', wraps=store._check_runtime) as check):
+                        replay = store.search(grid)
+                    self.assertEqual(check.call_count, 2)
+                    self.assertEqual(limits.call_args_list, [call(limits=1), call(limits=1)])
+                    self.assertEqual(replay.checkpoint_summary_['new_folds'], 0)
+                    self.assertEqual(replay.checkpoint_summary_['reused_folds'], 4)
+                    for key in ('diagnostics', 'eligibility'):
+                        self.assertEqual(replay.checkpoint_summary_[key], expected.checkpoint_summary_[key])
+                    np.testing.assert_equal(replay.cv_results_, expected.cv_results_)
+                    self.assertEqual({path: path.read_bytes() for path in folds.glob('*.json')}, saved)
 
     def test_completed_source_survives_interruption_before_alias_commit(self):
         real_write = checkpoint._write_receipt

@@ -675,6 +675,17 @@ they are not clipped. Use `--pixel-input-range 0-1` for already scaled data
 to avoid dividing again. Values in `[0, 1]` also fall within the raw range,
 so they cannot establish the intended range automatically.
 
+When the example's `UnitPixelScaler` fits a pandas DataFrame with string
+column names, it records their exact text and order. Python and NumPy strings
+with the same text identify the same pixel. Use distinct names to identify
+each pixel. Reordered or renamed columns raise an error before scaling.
+The default output is a separate C-contiguous float64 array. With
+`.set_output(transform="pandas")`, the output carries the fitted names
+and the input row index. Arrays and frames with integer columns use positions.
+When only one side supplies feature names, scikit-learn warns and scaling
+uses the supplied order. A scaler saved without fitted names needs a refit on
+named columns to verify their order.
+
 Explicit `--preprocessing standard` opts into `StandardScaler`. Each CV
 training fold fits its own means and variances and applies them to that
 fold's validation rows. The separate final fit learns its scaler from the
@@ -729,6 +740,299 @@ and no automatic refit. Only parameter combinations not yet evaluated are
 proposed. Earlier candidates remain eligible, and verified completed fold
 records can be reused across an explicit resume. This is separate from
 optional reuse of the classifier's cached base fits.
+
+### Choosing inputs for adaptive search
+
+Choose the input representation before starting a Python study. With
+`checkpointing=True`, the runner snapshots numeric features into a dense
+matrix, retains ordered string column names where available and numbers rows
+by position. With `checkpointing=False`, estimators can use the original
+per-column dtypes and sample index. This fresh mode also supports custom
+pipelines that recalibrate a frozen predictor with a fold-local copy.
+
+For example, a scaler that processes a `float32` sensor can round differently
+when a second `float64` column gives the checkpoint matrix a common
+`float64` dtype. A later threshold can then change a prediction or the winning
+grid setting even though the original numbers survived conversion exactly.
+For one public release, a new run issues one `FutureWarning` if the keyword
+is omitted and checkpoint preparation changes a pandas feature dtype or
+cannot verify it. The warning names the training or held-out input for each
+reason. For example, a frame may supply an independent dense export and
+calculate a column's native dtype in application code. The runner skips
+that calculation and reports the uncertainty, even if the two dtypes might
+match. A positional frame whose own export changes the number of columns
+also lacks a one-to-one dtype comparison. The dtype check never inspects
+the keys or values of ordinary metadata in `DataFrame.attrs`. If a subclass
+stores keys with application-defined equality
+directly in the same dictionary as pandas’ internal fields, the check may
+report an unverified dtype to avoid calling those comparisons.
+The following public release will
+require an explicit choice for either a confirmed change or an unverified dtype.
+This applies to newly started pair-recovery and equivalent-fold-reuse runs.
+A verified resume uses the recorded representation. The warning compares
+stored pandas column dtypes. A pipeline that depends on the row index, the
+target container, or a DataFrame subclass that transforms a column when it
+is selected may need fresh mode even when all stored dtypes are preserved.
+
+```python
+from adaptive_search import predict_adaptive_result, run_adaptive_search
+from search_support import new_run_directory
+
+result = run_adaptive_search(
+    pipeline, grid, X_train, y_train, X_test, y_test, folds,
+    new_run_directory("results/sensors"), checkpointing=True,
+)
+if result["model"] is not None:
+    predictions = predict_adaptive_result(result, X_new)
+```
+
+The helper uses the fitted result's mode and the column-order check from
+held-out scoring. Each checkpointed prediction batch gets its own common
+dtype. Calling `result["model"].predict(X_new)` directly passes `X_new` to
+the fitted pipeline as supplied. Use the helper for the same input handling
+after an ordinary fit or a final-only recovery fit. Completed replay returns
+the recorded reports without a fitted model.
+
+### Adaptive grid settings and scoring
+
+On the adaptive `gamma` and regularization (`lambd` or `C`) axes, the estimator
+receives each supplied Python or NumPy integer or floating-point scalar in its
+original type. For example, a `numpy.float16` coefficient can change the
+precision of a custom estimator's exponential. The planner orders coordinates
+and computes new midpoints and extensions in binary64. Each supplied coordinate
+must be finite, positive and exactly representable in binary64. Use one scalar
+type per coordinate on an axis. Repeated values of that type share one grid
+entry. The `initial_coefficient_types` field in `run.json` lists the scalar
+classes in grid order for axes containing values other than Python floats.
+
+For a choice that JSON represents incompletely, such as a NumPy scalar, tuple,
+array or estimator, the stage and selection reports include `grid_choice_indices`.
+Each index is zero-based within that parameter's choices in `run.json`. For
+example, `[np.float16(1), 1.0]` displays as two equal JSON numbers. Index 0
+identifies the binary16 choice and index 1 identifies the Python float.
+`initial_grid_choice_types` gives their classes in that order. A fresh run can
+report the position of an opaque choice such as a callable from the supplied grid.
+
+Completed checkpoint replay verifies the grid and resolves those positions
+against its scientific values, including the contents of nested settings.
+The returned parameter dictionaries can configure a model using the original
+grid choices. The final-only handoff records the selected positions and verifies
+the caller-supplied estimator before fitting. Keep the original estimator and
+grid when reproducing a run with fitted components or other scientific objects.
+
+For a precomputed kernel, similarity or distance matrix, the checkpoint
+runner reads scikit-learn's pairwise input tag on the configured candidate.
+Supply a square training matrix in sample order. Both axes of the fit
+matrix follow the fold's training indices. Validation rows use those same
+training columns in that order. Named matrices retain the corresponding
+column names. Final refitting uses the full training matrix, and held-out
+rows must have one column per original training sample in the same order.
+
+An inner search or feature selector can use a named scikit-learn scoring
+rule to choose the model that reaches the outer accuracy evaluation.
+Checkpoints bind the registered metric, its sign, response method and
+options for declared `scoring` settings and explicit grid choices.
+Worker fits and final-only recovery verify those rules. A grid that
+replaces components can bind rules for several possible owners, including
+losing candidates. Use a fresh search for application-defined metric
+implementations that the checkpoint cannot identify.
+
+For a fresh adaptive run, pass `checkpointing=False` to the Python function.
+This uses scikit-learn's ordinary cloning during cross-validation and final
+refitting. For example, a custom calibration step receives a genuine
+`FrozenEstimator` on every fold. A calibrator that adjusts pretrained
+coefficients should make a fold-local copy before editing them, since
+scikit-learn can share the frozen predictor across clones.
+Use this mode for `CalibratedClassifierCV(method='isotonic')` around a frozen
+predictor. Its fitted isotonic model falls outside the checkpoint policy.
+
+When the target is a pandas Series, the fold estimator receives the selected
+rows with their original index, name and, for a categorical Series, category
+order. The final fit receives the full training target. This lets a calibrator
+use sample IDs or a declared category order during tuning and refitting.
+
+The default checkpointed workflow fits and scores folds on its owned dense
+target. For example, an ordinary list of Python integers becomes a NumPy
+integer array. A custom class identifier can compare differently with a Python
+integer and a NumPy integer. Use the fresh workflow when that distinction,
+the pandas index, or the target container is part of the estimator's behavior.
+
+```python
+from adaptive_search import run_adaptive_search
+from search_support import new_run_directory
+
+result = run_adaptive_search(
+    pipeline, grid, X_train, y_train, X_test, y_test, folds,
+    new_run_directory("results/fresh-calibration"), checkpointing=False,
+)
+```
+
+Both modes use the same fixed training folds, adaptive candidate policy and
+acceptance rules before the final fit and held-out evaluation. A fresh run
+writes the stage scores, selection and review to its output directory. After
+an interruption, start again in a new directory. Resuming completed folds,
+recovering individual class pairs and reusing equivalent folds require the
+default `checkpointing=True`.
+
+Fresh search captures held-out labels before fitting. When a prediction
+compares class IDs by scalar type, the accuracy calculation retains the
+original operands, including Python integers supplied in a list. Temporal
+observations can use different resolutions even when converting them all to
+one NumPy datetime unit would overflow.
+
+The Python checkpoint runner accepts dense numeric pandas DataFrames with
+distinct string column names. Each fold, the adaptive final fit and held-out
+prediction receive those names in order, including NumPy string labels
+converted to their full Python text. The checkpoint owns a dense NumPy
+snapshot, so the pipeline receives a common matrix dtype and positional row
+numbers. Named estimator inputs use the machine's native byte order for
+pandas indexing. The checkpoint fingerprint retains the snapshot's original
+dtype and byte order. A caller's row index, individual column dtypes and
+DataFrame subclass methods are outside that snapshot.
+
+When a checkpoint combines integer and floating-point features into one
+matrix, the common dtype must preserve each observed integer exactly. For
+example, the IDs `2**53` and `2**53 + 1` become the same `float64` value.
+Use `checkpointing=False` to fit on the original input if the conversion
+would lose precision, or prepare exact values first, such as integer offsets
+from a fixed reference time. This applies to mixed numeric DataFrames,
+positional rows and Arrow tables during training, held-out scoring and recovery.
+For a pandas sparse column, its fill value also has to survive conversion if
+any row uses it. For example, a sparse integer column can use NaN to record a
+missing measurement. A dense integer matrix that replaces that NaN with zero
+would change the input to the estimator.
+
+Arrays and frames with entirely non-string labels use positional features.
+Mixed string and non-string column labels raise an error.
+If integer IDs identify features in a checkpointed search, convert each
+frame's own integer column labels to distinct strings before starting the
+search or supplying held-out data. This records the IDs in the checkpoint.
+
+Checkpointed CV, held-out scoring and final-only recovery require explicit
+values for masked features and class labels. A NumPy `MaskedArray`, even
+with an empty mask, can change how an estimator reads a row. The runner
+refuses it before copying the backing values. For positional collections,
+including lists, deques and custom indexed sequences, it captures rows once
+and checks nested observations before constructing the matrix. An explicit
+buffer or NumPy array protocol supplies the values of a provider in preference
+to iteration. A selected `__array_interface__` dictionary must omit `mask`
+or set it to `None`. Any validity map, including an all-valid map, requires
+explicit preparation because dense conversion discards it. A provider
+returning a NumPy masked array also requires explicit values. The runner
+checks pandas nullable integer, floating
+and Boolean arrays with missing entries, and NumPy masks retained by those
+arrays or a pandas `NumpyExtensionArray`. For categorical class labels,
+this includes the selected level catalogue. A nullable integer level can
+retain a NumPy mask even when its pandas bitmap marks every level as valid.
+The same storage checks apply to a vector of nullable outcomes directly.
+A custom `__array__` or categorical level `take` can delegate to pandas
+and discard a mask from the stored outcomes. Checkpointing then requires
+explicitly prepared labels or a separate outer buffer, C array structure
+or unmasked array-interface export. This applies to pandas label rows
+inside positional collections as well.
+Fully observed nullable numeric
+columns whose values retain their validity and plain floating-point columns
+containing explicit NaNs can use the usual dense snapshot. A pandas validity mask can mark a
+floating-point NaN or a temporal NaT as observed even when every mask bit
+is valid. Dense pandas columns report that same value as missing. If a
+selected row has this disagreement, checkpointing requires explicit values
+for the matrix. This includes selected categorical and Arrow dictionary
+levels. Unused NaN levels do not change a row's validity.
+For checkpointing, prepare the intended values
+before starting the study, for example with `X.filled(fill_value)` when that
+replacement is appropriate for the sensor. For an estimator that reads the
+feature mask itself, run `run_adaptive_search(..., checkpointing=False)`
+in a fresh directory. Class labels must still be valid for the estimator
+and the accuracy scorer.
+
+For pandas features and multi-column held-out labels, the checkpoint inspects
+the stored columns before pandas assembles a dense matrix. Built-in numeric,
+fully observed nullable and ordinary numeric sparse columns use the usual
+snapshot. A custom extension array, including a subclass of a pandas array
+or a custom array behind categorical levels, may expose additional validity
+information to the estimator. This also applies to a Series supplied as a row,
+custom NumPy storage inside a pandas column, and extension instances with
+custom conversion methods. An unrecognized pandas storage format follows
+the same rule. Such storage requires a separately selected
+outer buffer, C array structure, or array-interface dictionary with explicit
+dense values. The same requirement applies to known masked storage, including
+a NumPy mask in a nullable column, categorical codes, or string storage,
+and nulls in Arrow numeric columns. For example, `SparseArray.from_spmatrix`
+can retain a mask on the explicitly stored values even when the dense
+matrix shows only the underlying readings. An outer `__array__` method can
+delegate to pandas and lose column validity. When an independent export is
+unavailable, prepare the intended dense values with their original column
+names, or run the mask-aware estimator with `checkpointing=False`.
+
+For Arrow arrays, chunked arrays, tables, record batches and Arrow-backed
+pandas columns, the checkpoint checks each column's validity before dense
+conversion. Fully observed primitive, decimal, text and binary values follow
+the usual feature or label rules. Native Arrow input can carry an explicit
+floating-point NaN. Pandas matrix columns also undergo the row-validity
+check described above.
+For dictionary-encoded values, every chunk must have valid indices and a
+fully observed dictionary, including unused entries. To use nested,
+run-end encoded, union or extension values, prepare explicit dense values
+or use `checkpointing=False` with an estimator that accepts them.
+
+For both features and targets, the checkpoint fingerprints the memory layout,
+scalar type, byte order and dtype metadata as well as the data bytes. For example, a change
+from double to long double can change the estimator's numerical method even
+on a platform where the two types have the same width. Metadata can use text
+keys and values of type string, bytes, integer, float, bool or `None`. A dtype
+with other metadata needs an explicit conversion before checkpointing.
+On little-endian systems that store an 80-bit x87 value in 16 bytes, the
+checkpoint sets the six padding bytes to zero in its owned data, including
+each component of a complex number. This makes independently reconstructed
+inputs replayable while preserving every bit of the numerical representation.
+Object-typed feature matrices require conversion to the intended numerical
+dtype for both training and held-out scoring.
+Parallel folds share the dense storage through joblib and reconstruct its
+original dtype in each worker. The same data identities protect held-out
+scoring and final-only recovery.
+
+When training and held-out inputs are both named, the adaptive and legacy
+Python search workflows check their complete column order before CV. An
+unnamed array supplies values in the caller's feature order. Checkpoint
+and final-only recovery identities bind each named input's values to its
+ordered labels and pandas version. A renamed frame or its positional array copy therefore
+requires a fresh run. For predictions from a fitted adaptive search, use
+`predict_adaptive_result` as shown above. For calls directly to a returned
+pipeline, the `NamedColumns` first step checks column order as described in the
+[named DataFrame example](../README.md). Legacy grid search also passes
+DataFrame subclasses to the supplied pipeline. Put this guard before
+`StandardScaler` when the subclass uses NumPy string labels.
+For legacy CV with multiple workers, convert any NumPy column name ending
+in NUL on a training DataFrame subclass to its full Python string with
+`str.__str__(name)`. NumPy can truncate that label during transfer to a
+worker. Single-worker CV accepts it directly.
+In legacy process CV, direct file-backed NumPy object features and labels
+travel by value. The DWD search helper preserves private edits and the row
+order of supported numeric mappings, including mapped fold indices.
+The parent fits the selected model on the full training data and evaluates it
+on the held-out data after the workflow's usual label and column normalization.
+For DataFrame subclasses, a training frame with mapped dense NumPy storage
+must support a deep copy that retains its class and owns the copied buffers.
+Custom subclass state and frame attributes must be suitable for joblib
+process transfer.
+The MNIST archive readers flatten
+image coordinates into positional features.
+
+Take care with a scikit-learn `ColumnTransformer` if two names differ only
+by a trailing NUL. For example, with columns `["a", "a\0"]`, the list
+selector `["a\0"]` can select the first column during fitting and the second
+during prediction. Use distinct names without trailing NULs, or put
+`NamedColumns` first and select the second column by position with `[1]`.
+If you supply a custom callable selector to legacy CV, its selection rule
+must survive scikit-learn cloning and joblib serialization.
+
+When a Python column selector contains two literal surrogate code points
+that JSON would combine into one character, the example reports encode
+that text as a string beginning with `~ensemble-dwd:utf8:`, followed by
+hexadecimal UTF-8 bytes using Python's `surrogatepass` handler. Keys and
+values originally starting with this prefix use the same encoding. Read a
+report with `report_json_loads(path.read_text(encoding="utf-8"))` from
+`examples/search_support.py` to restore the exact selector text.
 
 Omit `verbose` when calling `run_adaptive_search`. The keyword is deprecated
 and has been ignored since v0.3.4. Existing calls, including those that pass
@@ -960,8 +1264,21 @@ existing prediction. Candidate comparisons use exact fractions, with equal
 seed weights within each fold and equal weights across folds. They do not pool
 unequal folds by row count. Public scores remain floats, rounded once from the
 exact mean; `accuracy_evidence` retains the counts and exact mean. Exact ties
-keep the original candidate order. Search geometry, tolerances and budgets
-are unchanged.
+keep the original candidate order. The example reconstructs the overall mean
+from the counts and checks it against the supplied score. For the standard
+records produced by the example, it also checks the numerator and denominator
+of every fold mean. These comparisons use Python integer precision for signed
+and unsigned NumPy integers in scores, historical score tokens, and tie and
+improvement tolerances.
+
+Callers supplying their own evidence can use ordinary dictionaries and lists.
+Use standard string field names for independent verification of each fold.
+For custom container comparisons or keys that define their own equality or
+hash, the example honors the native comparison. A custom comparison can
+consume a field on its first read, so it determines whether those fold values
+agree. A read-only mapping proxy also uses its native comparison when the
+Python runtime reports no unique backing mapping. The overall score is still
+checked against the original counts.
 
 Older records do not acquire inferred counts. If a supplied result collection
 contains a valid candidate without count evidence, comparisons for that
@@ -989,6 +1306,12 @@ are saved before the explicit final fit; `refit.json`, `status.json` and
 `failures/failure-*.json` record later outcomes. An accepted search fits all
 training rows, then scores the separate held-out set.
 
+Refit reports use stored diagnostic values. A custom classifier can expose
+an expensive or randomized calculation through a property such as
+`diagnostics_`. The search skips those calculations so that collecting a
+report preserves the fitted state used for prediction. Final-only recovery
+uses the same rule.
+
 No data are loaded without `--run`. The preview reports initial costs and
 total candidate budget separately. The default output is a unique
 `results/mnist-*` directory. `--cache-dir` selects a trusted base cache and
@@ -1002,6 +1325,288 @@ policy and budgets, job count, and CV-worker runtime match. Common sources and
 libraries must remain unchanged. The coordinator is checked separately under
 [checkpoint runtime identity](#checkpoint-runtime-identity); mismatched identity
 or live ownership blocks reuse.
+
+In the Python example API, `CheckpointedCV` also identifies the trained state
+inside a supported scikit-learn `FrozenEstimator`. For example, two frozen
+`KernMD` classifiers trained on different labels can share constructor
+parameters and give opposite predictions. They receive separate fold records.
+The checkpoint checks which components can access a supplied frozen predictor.
+For example, a stock pipeline may use a frozen scaler followed by a classifier
+that sees only its numeric output. If application code can access the scaler
+itself through an unverified path, the checkpoint raises an error naming that
+path. The error stops the requested search, including when a grid alternative
+would introduce the component. Use ordinary scikit-learn cross-validation
+for that pipeline. Its interrupted fits will need to be repeated.
+The coordinator captures the pretrained model and gives each fold its own
+copy. The receipt records a SHA-256 digest. Repeating a search with identical
+snapshot bytes can reuse its folds. Independent fits that serialize differently
+can require new folds even when their predictions agree.
+If you refit a transformer inside a returned model or selected parameter
+and submit it to a later search, the later search captures its current fit.
+When a grid uses one trainable estimator in two places, scikit-learn clones
+each occurrence independently so each can receive its own settings.
+For supported NumPy random generators in a pretrained model, the snapshot
+includes the current draw state and the seed sequence used to spawn child streams.
+Repeated references to the same fitted array remain shared. If two distinct
+array views in one snapshot overlap, the checkpoint raises an error before
+using that model. Use the same array object where appropriate, or use
+ordinary cross-validation if the model relies on distinct overlapping views.
+If two pipeline steps or grid parameters reference the same `FrozenEstimator`,
+they share one wrapper within a candidate. Replacing its `estimator` updates
+both positions. An inner grid search can make that replacement during its
+own fit. Fold records distinguish the shared wrapper from two independently
+wrapped models with identical fitted values. Sharing inside one pretrained
+pipeline is also preserved.
+The checkpoint rejects a wrapper shared between a pretrained snapshot and an
+exposed step or another pretrained snapshot. For example, a scaler used in
+both a frozen classifier's fitted pipeline and a separately tuned step crosses
+this boundary. Use distinct wrappers if the two positions should be configured
+independently, or use ordinary cross-validation when they must change together.
+Two separately wrapped models used in the same candidate must also have
+independent mutable fitted state. For example, wrapping the same fitted
+scaler twice, or giving two scalers views of the same fitted mean, would
+split a calibration across two private copies. Use one shared wrapper when
+the steps need the same predictor. For distinct wrappers that must share
+fitted storage, use ordinary cross-validation. Alternatives in the outer
+checkpoint grid run in separate fits. A nested scikit-learn search can fit
+several alternatives in sequence inside a single checkpoint fold. An early
+candidate can change a fitted scaler that a later candidate reads. Supply
+independently fitted inputs to that inner search when its distinct frozen
+snapshots would share state. An enclosing search that replaces an inner
+grid can make the active scaler ambiguous. The checkpoint can refuse such
+a configuration even when a particular replacement gives the same scores.
+Tuning the inner grid directly or supplying independent fitted scalers
+avoids that ambiguity.
+Adaptive search checks the template and potential grid combinations before
+replaying a completed run. A bare fitted choice for an `estimator` parameter
+can become a pretrained snapshot when the grid also replaces its parent.
+Keep its nested wrappers independent of wrappers supplied elsewhere in the
+same search.
+For a frozen terminal model, row hashes and sizes refer to pretraining, and
+the example omits class counts it cannot infer from that training set.
+
+For trainable components, checkpoint identity includes local `set_output`
+settings and scikit-learn metadata requests made with methods such as
+`set_fit_request`. Changing a nested request or its alias can change which
+training data reach that step. NumPy arrays supplied to an estimator with
+a custom scikit-learn clone must own their storage independently. A clone
+that retains a slice can read coefficients outside it, and two parameters
+that share storage can affect one another during fitting. Supply the complete
+calibration array as a parameter when the estimator needs those coefficients.
+Ordinary scikit-learn estimators can use array-valued parameters such as
+`GaussianNB(priors=...)` in serial or process-based CV.
+
+A custom clone can copy several parameters together and preserve their
+shared state. A random-feature classifier that draws twice from one
+generator receives successive feature indices. Two independently seeded
+generators can each return the first index. The checkpoint records which
+declared lists, dictionaries, trainable estimators and random streams the
+clone shares, including shared bit generators, spawning sequences and
+mutable seed entropy. An ordinary parent can also retain a shared child
+when the child's clone returns itself. Changing that relationship changes
+the configured candidate's identity. Two distinct transformers can also
+share their output configuration. For example, one call to `set_output`
+can then change whether the other returns a DataFrame with named columns.
+The checkpoint records that relationship when the clone preserves it.
+When a custom clone can retain mutable state shared with a
+`FrozenEstimator`, taking a private snapshot can change a fold's predictions.
+For example, changing a trainable transformer's output format can also
+change the output of a pretrained scaler if both use the same configuration
+dictionary. The checkpoint refuses overlapping trainable and pretrained
+inputs, including shared coefficient arrays and random streams. Supply
+independent inputs or use ordinary cross-validation to preserve the sharing.
+
+A custom classifier might copy a pretrained logistic model's coefficients to
+calibrate its margins on each fold. A serializer that handles the exact
+scikit-learn wrapper type can change how that copy shares coefficients with
+the predictor. The choice can matter only during prediction, even when every
+validation score agrees. Use `run_adaptive_search(..., checkpointing=False)`
+for adaptive tuning with this calibration. The resumable example refuses
+the wrapper-visible custom component before it can produce a score. Changing the outer worker count
+does not make that component eligible.
+
+For trainable estimators reached by a
+custom clone, the checkpoint requires retained instance fields to be
+represented by constructor parameters or the supported scikit-learn
+configuration. A custom wrapper that deep-copies an unfitted random
+forest can retain its internal tree prototype. Use scikit-learn's default
+cloning for a wrapper that refits the forest on each fold, or use ordinary
+cross-validation when the wrapper must preserve additional private state.
+
+A supplied NumPy `Generator`, or a
+`RandomState` constructed with a seeded bit generator, contributes both
+its draw state and its spawning seed. The checkpoint checks that cloning
+preserves them. If the installed NumPy loses the spawning seed during
+cloning, supply an integer seed when the estimator accepts one, or construct
+the generator from a declared seed inside `fit`. An integer-seeded
+`RandomState` supports legacy draws, including a cached Gaussian. On NumPy
+builds where cloning it creates a new spawning seed, the checkpoint admits
+its use for verified estimators that use those legacy draws. For a custom
+estimator on such a build, pass an integer seed and construct its random
+state inside `fit`. Use a generator with an explicit spawning seed for
+methods that create child streams.
+Estimators with active scikit-learn callbacks
+require removing those callbacks with `set_callbacks()` before checkpointed CV.
+During concurrent fits, private frozen wrappers keep scikit-learn's temporary
+callback context local to the calling thread. Independent outer CV workers
+and inner fits that only read frozen predictors can run in parallel. If an
+inner grid changes the same frozen wrapper to different predictors, use
+`n_jobs=1` for that search and its enclosing meta-estimators, or supply the
+different whole frozen steps as choices. With serial enclosing meta-estimators,
+a threaded search can apply a fixed replacement when the checkpoint can verify
+that every branch retaining the wrapper makes that same assignment. A Pipeline
+with list-valued `steps` can remove the wrapper by replacing a named step.
+For a tuple, replace the full collection. If the declared configuration does
+not establish which object receives a replacement, supply whole steps or use
+a serial inner search. When parallel inner fits and frozen setters occur in the
+same nested search, supply fully configured search objects as choices. Changing
+an inner grid during fitting can otherwise introduce competing writes several
+levels below it.
+
+A search can also choose a worker count during fitting, for example when
+successive halving uses `resource="n_jobs"`. The checkpoint checks actual
+access to the supplied frozen predictors. This includes a frozen step obtained
+from a supplied pretrained pipeline. If one thread replaces a predictor and
+another reads it, the fold requires a verified fixed replacement. Otherwise
+the fit stops, including when the calling thread makes the change or an
+enclosing search assigns a finite score to failed fits. The rejected result is
+excluded from both the fold records and the pipeline cache. Using separate
+whole frozen steps lets workers evaluate the alternatives independently.
+The same check applies when scoring a validation fold or the held-out set,
+including final-only recovery. Scoring starts a fresh check, so a predictor
+configured serially during fitting can be read by several prediction workers.
+This also applies to a process that keeps the fitted predictor alive between
+the training and prediction calls.
+If prediction needs different heads for different rows, give each worker
+its own frozen predictor. A conflicting prediction cannot supply a fold
+score or a completed held-out result.
+The check covers replacements made through the supplied frozen wrappers in
+admitted configurations. An independent custom step must produce reproducible
+outputs from its declared settings and inputs.
+
+With multiple CV workers, each process checks its configured model against
+the expected fold identity before fitting or recording equivalent-fold reuse.
+For example, if a custom serializer drops a scaler's centering setting during
+transport, a row that inherits that setting can fail this check. Use
+`jobs=1` or a serializer that preserves the setting.
+
+Adaptive search compares grid choices that have the same joblib hash. A
+custom pickle reducer on a model or its enclosing pipeline can hide distinct
+constructor settings, different pretrained states, or the difference between
+a trainable and a frozen choice. When that happens, the search raises a
+checkpoint error before CV. Supply choices with distinct joblib hashes.
+For example, a grid for the `scale` step can pass
+`{'scale': [FrozenEstimator(first), FrozenEstimator(second)]}` directly when
+a reducer discards the fitted state of the bare transformers.
+
+An inner search can also change a frozen wrapper that an outer grid choice
+shares with the pipeline template or another grid dimension. When two choices
+have the same joblib hash and differ in that sharing, the adaptive search
+refuses them before scoring. Evaluate the two layouts in separate runs.
+
+A scikit-learn `Pipeline(memory=...)` caches both the transformed training
+rows and the fitted intermediate transformer. For example, a reducer can
+preserve a trainable scaler's settings while dropping the center it learned.
+Later candidates can then score validation rows with the wrong center, even
+when their checkpoint keys distinguish every frozen component.
+
+For checkpointed CV, final refit and final-only recovery, pass a trusted
+directory string, for example `Pipeline(steps, memory='run/pipeline-cache')`.
+The first checkpoint fit starts cold even if ordinary scikit-learn has
+populated that directory. The example uses the `checkpoint-pipeline-v6`
+joblib subdirectory. Later checkpoint runs can reuse entries for the same
+transformer, input data, settings, source and numerical runtime. The fitted
+model retains the public directory setting.
+
+The cache fingerprints the actual fit arguments and checks the transformed
+rows and fitted transformer together. Before joblib can publish an entry,
+both must serialize and restore successfully. Checked serialization visits
+dictionary keys, mapping contents, slot values and children created by the
+fit. Application-defined container subclasses, custom state-access or pickle
+hooks, and custom registered reducers on those values raise a checkpoint
+error. Use `memory=None` when a cached component stores an application-defined
+Python function. The check identifies stock Python hooks by their defining
+class, globals and installed code, including when an application wrapper
+copies a stock function's name and module. Every hit verifies the entry key, payload checksum,
+source and restored state before returning it. A checkpoint-owned frozen step
+carries the pretrained state as checked bytes. These checks add hashing,
+serialization and temporary memory proportional to the data being cached.
+
+On a verified cache hit, a reference to a supplied frozen predictor
+points to that fit's own wrapper. For example, if an earlier scaler and a
+later search share one wrapper, the earlier step sees the later search's
+replacement. Separately fitted predictors with independent state remain independent.
+When a transformer changes the supplied predictor or retains a view of its
+fitted storage, the checkpoint uses that fit's result locally. For example,
+a sliding window over a scaler's fitted mean must still see a later
+calibration of that mean. The same rule applies to overlapping array views
+created by the transformer itself. Structured NumPy records and dtype
+metadata can also contain fitted objects. A stored method such as
+`array.mean` keeps a reference to its array. Steps with these values use
+their actual fit for the current call. The cache preserves the NumPy scalar
+type, byte order and builtin dtype status, including when double and long
+double have the same width. A fitted boxed text or bytes scalar ending in NUL
+stays local when ordinary serialization would truncate its value. The cache
+compares input buffers before and after a cache miss so that an in-place transform, such as
+`StandardScaler(copy=False)`, runs again when its input must be changed.
+An exact reference to a training array can be rebound on a cache hit.
+A transformer that stores an independent copy can reuse its cache entry
+when its other inputs and settings match.
+
+A transform that receives or creates a NumPy random generator runs locally
+when restoring the transform from the cache could change its random stream.
+For example, a scoring transform that calls `Generator.spawn` needs the
+fitted generator's child stream as well as its next ordinary draw.
+
+If an admitted operation exports a live frozen predictor during a fit, its
+serialized state may depend on that fit's worker coordination. Affected
+transformer results stay local to that fit and scoring call.
+
+The adapter supports configured scikit-learn pipelines, their clones, and
+explicit directory choices for an inner search. To identify the recipient
+of a nested `__memory` choice, it reads the supplied estimator path and any
+explicit replacements along that path. This leaves unrelated grid choices and
+random distributions to scikit-learn. Supported paths use standard constructor
+parameters of stock estimators or named branches in `Pipeline`, `FeatureUnion` and
+`ColumnTransformer`. A non-pipeline estimator's `memory` grid setting must be
+a plain constructor field. A property's setter can interpret even `None` as
+a default directory and enable caching on a different pipeline. Omit this
+grid setting when the wrapper already has the intended configuration.
+If the path depends on custom parameter routing, a
+distribution of possible owners or a mixture of Pipeline and ordinary
+owners, configure the cache on the supplied pipelines directly. When one
+scikit-learn search configures another, supply a fully configured inner search
+as an estimator choice if its parameter grid or pipeline cache owner needs
+to change. The outer grid can still tune ordinary numerical settings.
+Outer process workers each open their own checked cache. Within a
+fold, use the standard sequential or threaded backend so that an inner
+search can report cache failures to the checkpoint. Sending an active cache
+adapter to a nested process pool raises a checkpoint error. Application
+code that creates or enables another cache internally must validate that cache itself. Cached
+components must have self-contained predictive state that survives standard
+Python serialization. External resources and behavior tied to object identity
+require `memory=None`. Cache files contain pickles and require a trusted
+directory.
+
+Coefficient and retention-ratio proposals keep estimator-valued choices
+fixed as they vary numerical parameters. Numerical confirmation uses the
+same pretrained predictors at the higher iteration cap and includes their
+identities in its own checkpoint. It verifies each shortlisted predictor
+against the digest recorded when the original search evaluated that
+candidate. Refitting a caller-owned estimator between stages can change that
+digest and prevent confirmation, including after a partial higher-budget run.
+
+This applies to frozen templates, pipeline steps and grid replacements.
+Supported stock models include `KernMD`, `KernGDWD`, `EnsembleKernelDWD`,
+`EnsembleKernelSVM`, `OvOClassifier`, `StandardScaler`, `LogisticRegression`,
+`LinearSVC`, `SVC`, `DecisionTreeClassifier`, and pipelines of supported
+components. Fitted arrays must have supported plain dtypes and contiguous,
+aligned storage. Custom predictors, callable kernels, sparse fitted state
+and other unsupported state raise an error. Conventional
+cross-validation remains available for those inputs. Checkpoints created
+before the fitted-state correction require a fresh run directory with the
+updated examples.
+
 The input archive can move or be repackaged when its decoded training and
 held-out arrays match. The original path remains in `archive-location.json`
 for the binary commands and `data-selection.json` for multiclass. Each
@@ -1086,9 +1691,11 @@ source checks and the Python 3.11 fallback, see the [inventory notes](candidate_
 
 Checkpoint identity includes the selector source in `tune_mnist.py`. Before
 reuse and adaptive selection, the workflow also checks a finite reviewed set
-of fourteen selector and exact-accuracy helpers and their dependencies against
-the adjacent sources and initially verified state. Initial verification checks
-source declarations as well as loaded function bodies and evaluated defaults,
+of selector and exact-accuracy helpers and their dependencies against
+the adjacent sources and initially verified state. The checkpoint checks the
+adaptive helper bindings in the module running the search, including when it
+was imported as `examples.adaptive_search` from a source checkout. Initial
+verification checks source declarations, loaded function bodies and evaluated defaults,
 rejecting stale bytecode whose defaults disagree with source. Changes to the
 reviewed helpers require reviewing guard coverage and updating release tests.
 These are consistency checks in a trusted Python
@@ -1119,11 +1726,18 @@ When NumPy error modes differ from their defaults, ordinary delegated joblib
 calls execute on the fold's thread so a kernel observes the same modes as the
 estimator that called it. An enclosing sequential or custom backend, an
 already nested caller, or a custom registration for joblib's named
-`threading` backend also keeps inner joblib work sequential. The checkpoint records which
+`threading` backend also keeps inner joblib work sequential. Application hooks
+on the built-in threading backend select this same policy. Both policies
+require the standard sequential backend for inline work, including work
+nested inside a threaded pair. If an OS
+access error prevents joblib from reading its CPU count, a fresh run selects
+this sequential inner policy. An explicit outer process pool still needs
+the OS access required by joblib. The checkpoint records which
 inner backend was selected and checks it on resume. With the threading backend
-it also binds joblib's visible CPU count, which controls relative requests such
-as `n_jobs=-1`. Each executing fold checks that count before and after model
-work. Estimators that explicitly
+it records the CPU count joblib uses for relative requests such as `n_jobs=-1`.
+It also records a differing process CPU budget used by OvO pair fitting.
+Each executing fold checks both capacities before and after model work.
+Estimators that explicitly
 choose another backend or create private pools control their own workers.
 Runs recorded with the earlier policy can be continued with their original source.
 The policy separates common source/library identity, the
@@ -1297,7 +1911,11 @@ final fit. The legacy nonresumable `run_search_workflow` has no such handoff.
 
 Supply the original training and held-out arrays and an unfitted pipeline
 configured exactly as selected, including the original preprocessing, concrete
-parameter types and declared final refit seed. Common sources/libraries and
+parameter types and declared final refit seed. The held-out labels use the
+same rules as the original adaptive score. For example, an object array of
+Python strings can be supplied again, and a single-column target must retain
+its shape. A one-dimensional target also supports the per-class report.
+Common sources/libraries and
 the saved CV-worker identity must still match under the runtime-role checks.
 Recovery checks both the supplied selected pipeline and the single-worker
 clone used for timing. Public `selection.json` or
@@ -1438,7 +2056,14 @@ single `model.predict` call, including pipeline query preprocessing, and
 `held_out_classification` records balanced accuracy and per-class support,
 prediction counts and recall from those same predictions. Balanced accuracy is
 the mean recall over classes present in the held-out labels; recall for a class
-absent from those labels is unknown. These are descriptive metrics: ordinary
+absent from those labels is unknown. For custom scalar comparisons, including
+case-insensitive instrument names, the report checks that equality defines
+disjoint classes and lists the classes in observation order. Distinct classes
+with the same published value also include the scalar's type where needed.
+The observed and predicted counts must each cover every held-out row, and the
+correct counts must agree with the held-out accuracy. If class membership or
+its published labels are ambiguous, the secondary report records its
+unavailability. These are descriptive metrics: ordinary
 accuracy remains the CV selection criterion. The work summary separates the
 secondary metric reporting interval from its existing held-out scoring interval.
 None of these intervals includes result-file publication. A completed replay
@@ -1797,7 +2422,10 @@ options. NumPy scalars or arrays and custom estimators or transformers do not
 gain equivalent-fold reuse; they use ordinary fitting when their exact
 checkpoint identity is supported. Custom scalar/container subclasses and
 object, structured, or metadata-bearing array parameters are rejected by the
-checkpoint helper. Schema 2 distinguishes parameter types, and earlier
+checkpoint helper. For an estimator or grid parameter containing NumPy text
+with a trailing NUL, pass the equivalent Python string with `str.__str__(value)`.
+Cloning or sending the NumPy scalar to a fold worker can truncate its text.
+Schema 2 distinguishes parameter types, and earlier
 checkpoint formats require a new run directory.
 Invalid options still fail validation. A failed or ineligible fold does not
 supply a reusable result. Existing completed-fold identity and integrity checks

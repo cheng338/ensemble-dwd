@@ -1,8 +1,22 @@
 # DWD dependency compatibility
 
-Ensemble DWD 0.4.2.dev3 declares `dwd>=2.0.3.dev3,<2.1`. The minimum
-version provides the public DWD operations used for learner construction
-and prediction, label preparation, classification
+Ensemble DWD 0.4.2.dev13 requires `dwd>=2.0.3.dev13`. Its fresh adaptive
+search uses `dwd.label_reporting.snapshot_scoring_target` to preserve the
+original class-label comparisons in held-out accuracy. It uses
+`dwd.model_selection.process_fold_calls` for process-parallel cross-validation.
+DWD also checks frozen classifiers inside the example
+search adapter during process CV. Ensemble uses
+`dwd.labels.preserve_class_labels`, which preserves fitted class representatives
+during model and prediction transfers. Ensemble also uses
+`dwd.runtime.prediction_backend_allows_workers_v1` to check whether
+package-managed scoring threads can run in the current joblib context.
+Ensemble uses `dwd.runtime.named_kernel_worker_count_v1` to determine the
+effective named-kernel worker count for private base fits and persistent
+cache identity. Binary and OvO prediction use
+`dwd.runtime.available_worker_cpus()` to apply the same joblib and
+process-affinity limits when starting workers.
+The minimum version provides the public DWD operations used for learner construction
+and prediction, feature-name validation, label preparation, classification
 reports, solver diagnostics, parallel reporting, cache identity and fitted
 state inspection. DWD also owns the decision about eligible prediction
 implementations through `dwd.prediction.supports_threaded_prediction_v1(model)`.
@@ -10,18 +24,18 @@ Ensemble checks its own fitted wrappers and the calling environment, assigns
 the class pairs to workers and combines their integer votes.
 The binary ensemble's optional second prediction worker uses the public
 `prediction_jobs` keyword on the final DWD child's `decision_function`.
-Compatible later 2.0 patches must preserve these
-operations. A new minor version needs its own review before the upper bound
-is raised.
+Each new DWD release is accompanied by an Ensemble DWD release that raises
+its minimum to that DWD version. Later DWD versions are eligible for
+installation.
 
 The published DWD 2.0.2 wheels predate several required interfaces and
 belong to the earlier Ensemble DWD 0.4.1 release. A missing or broken
 public interface can raise during package import or when a feature first
 loads it. An unsupported numerical option raises when the estimator uses
 it. A versioned operation such as
-`compact_solver_diagnostics_v1` must remain available with its documented
-semantics throughout the supported patch series. Incompatible changes need
-a separately named operation or a new dependency interval.
+`compact_solver_diagnostics_v1` must retain its documented behavior for
+Ensemble versions that call it. A separately named operation allows a new
+paired release to adopt changed behavior.
 
 For partial pair recovery, DWD defines which fitted kernel values enter
 the comparison between two fits. Adding a private DWD attribute or a
@@ -83,15 +97,15 @@ force the portable build, place only that wheel in `wheels`. The native
 release wheel targets standard x86-64 Windows CPython 3.12. Linux users can
 also build native helpers from DWD's matching sources. [DWD compiled-helper guide](https://github.com/cheng338/dwd/blob/v2.0.2/docs/compiled_residual.md).
 
-## Qualify a new DWD patch
+## Qualify a new DWD release
 
 1. Build the new DWD wheel and the candidate Ensemble wheel. Retain their
    source identities, versions and SHA-256 digests. Verify the Ensemble
-   wheel and sdist declare the same dependency interval.
+   wheel and sdist declare the same DWD minimum.
 2. In a fresh environment, let pip resolve and install the two artifacts.
    Run `python -m pip check` and confirm the two imports come from the
-   installed wheels. When testing a later patch, repeat with the same Ensemble
-   wheel and the DWD 2.0.3.dev3 floor.
+   installed wheels. When qualifying an Ensemble wheel with a later DWD
+   version, also check it with its declared DWD minimum.
 3. Exercise the public interfaces with the installed tests for labels
    and scoring, diagnostics, cache reuse, checkpoint recovery and final
    fitting. Use the candidate source's native or portable route checks for
@@ -100,5 +114,5 @@ also build native helpers from DWD's matching sources. [DWD compiled-helper guid
 
 Report the actual DWD versions and artifacts tested. A locally versioned
 development build can exercise the resolver and the public interfaces before a
-second release is available. Qualification of a published patch requires
+second release is available. Qualification of a published release requires
 testing its actual distribution artifacts.

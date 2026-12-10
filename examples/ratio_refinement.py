@@ -5,18 +5,16 @@ It changes candidate selection only; fitting, fold scoring and numerical
 controls remain the responsibility of the existing checkpointed CV workflow.
 An accepted local search is empirical evidence, not an optimality certificate.
 """
-from copy import deepcopy
 from dataclasses import asdict, dataclass
 import hashlib
 from itertools import product
-import json
 import math
 from numbers import Integral, Real
 
 import numpy as np
-from joblib import hash as parameter_hash
+from planner_choices import parameter_hash
 
-from search_support import json_safe
+from search_support import copy_search_record, json_safe, report_json_dumps
 from search_support import score_token, comparable_tokens
 
 
@@ -78,8 +76,8 @@ def validate_ratio_grid(initial_grid, coefficient_config, ratio_config):
 
 def _state_hash(state):
     content = {key: value for key, value in state.items() if key != 'state_hash'}
-    encoded = json.dumps(json_safe(content), sort_keys=True, separators=(',', ':'),
-                         allow_nan=False).encode('utf-8')
+    encoded = report_json_dumps(json_safe(content), sort_keys=True, separators=(',', ':'),
+                                allow_nan=False).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -129,9 +127,9 @@ def _brackets(results, anchor, axes, bounds, coefficient_config, ratio_config):
     return all(item['resolved'] for item in details.values()), details, boundaries
 
 
-def _patches(results, parents, axes, bounds):
+def _patches(results, parents, axes, bounds, supplied):
     """Return at most 27 tuple-preserving local points per selected parent."""
-    from adaptive_search import (_adjacent, _conditional_values, _context,
+    from adaptive_search import (_adjacent, _bind_coefficients, _conditional_values, _context,
                                  _midpoint, _outside)
     all_parameters = results['params']
     patches, exhausted = [], []
@@ -148,7 +146,7 @@ def _patches(results, parents, axes, bounds):
             neighbors = _adjacent(value, conditional)
             shared = sorted({float(parameters[axis]) for parameters in support})
             global_neighbors = _adjacent(value, shared)
-            points = [parent[axis]]
+            points = [value]
             for position, side in enumerate(('low', 'high')):
                 neighbor = neighbors[position]
                 generated = None
@@ -179,9 +177,10 @@ def _patches(results, parents, axes, bounds):
                     points.append(float(generated))
             choices.append(sorted(points))
         for coordinates in product(*choices):
-            overrides = {axis: float(value) for axis, value in zip(axes, coordinates)
-                         if value != parent[axis]}
-            candidate = {**deepcopy(parent), **overrides}
+            overrides = {axis: value for axis, value in zip(axes, coordinates)
+                         if value != float(parent[axis])}
+            candidate = _bind_coefficients({**copy_search_record(parent, parameters=True),
+                                            **overrides}, supplied)
             patches.append((candidate, {'parent_key': parent_key, 'axes': overrides,
                                        'key': parameter_hash(candidate)}))
     return patches, exhausted
@@ -195,18 +194,20 @@ bracket. Every scheduled stage must finish before it earns stability credit.
 The saved policy state is JSON round-trip safe; candidate reconstruction uses
 unchanged parent records to retain the original fixed parameter values/types.
 """
-    from adaptive_search import (_evidence, _initial_grid,
-                                 _policy_records)
+    from adaptive_search import (_bind_coefficients, _coefficient_types, _evidence, _initial_grid,
+                                 _policy_records, _supplied_coefficients)
     from tune_mnist import fully_valid_candidate_mask, ranked_valid_indices
     bounds = validate_ratio_grid(initial_grid, coefficient_config, ratio_config)
     grid = _initial_grid(initial_grid, coefficient_config)
+    supplied = _supplied_coefficients(grid, coefficient_config.axes)
     axes = (*coefficient_config.axes, coefficient_config.prefix + 'sv_selection_ratio')
-    state = deepcopy({} if state is None else state)
+    state = copy_search_record({} if state is None else state)
     if state and state.get('state_hash') != _state_hash(state):
         raise ValueError('Ratio policy state checksum does not match its contents.')
     if state.get('schema_version', 1) != 1:
         raise ValueError('Unsupported ratio policy state schema.')
-    identity = parameter_hash((asdict(coefficient_config), asdict(ratio_config), grid))
+    identity = parameter_hash((asdict(coefficient_config), asdict(ratio_config), grid,
+                               _coefficient_types(grid, coefficient_config.axes)))
     if state.get('identity', identity) != identity:
         raise ValueError('Ratio policy state belongs to different settings or initial grid.')
     state.setdefault('schema_version', 1)
@@ -281,7 +282,9 @@ unchanged parent records to retain the original fixed parameter values/types.
         for item in pending['candidates']:
             if item['key'] in seen:
                 continue
-            candidate = {**deepcopy(parent_lookup[item['parent_key']]), **item['axes']}
+            candidate = {**copy_search_record(parent_lookup[item['parent_key']], parameters=True),
+                         **item['axes']}
+            _bind_coefficients(candidate, supplied)
             if parameter_hash(candidate) != item['key']:
                 raise ValueError('Ratio policy pending candidate identity changed.')
             missing.append(candidate)
@@ -304,7 +307,8 @@ unchanged parent records to retain the original fixed parameter values/types.
     bracketed, bracket, boundaries = _brackets(
         results, leader, axes, bounds, coefficient_config, ratio_config)
     state.update(winner_bracket=bracket, winner_bracket_resolved=bracketed,
-                 boundary_directions=boundaries, best_parameters=json_safe(leader),
+                 boundary_directions=boundaries, best_candidate_index=int(ranked[0]),
+                 best_parameters=json_safe(leader),
                  best_mean_score=best)
     if bracketed and state['stable_rounds'] >= ratio_config.stable_rounds:
         return finish('valid local coefficient and ratio brackets with stable completed rounds; '
@@ -313,7 +317,7 @@ unchanged parent records to retain the original fixed parameter values/types.
         return finish('ratio_round_budget: local bracket or stability remains unresolved')
 
     parents = [results['params'][int(index)] for index in ranked[:coefficient_config.top_k]]
-    patches, exhausted = _patches(results, parents, axes, bounds)
+    patches, exhausted = _patches(results, parents, axes, bounds, supplied)
     state['parameter_limits'] = exhausted
     if exhausted:
         from stage_reporting import encode, safe_report

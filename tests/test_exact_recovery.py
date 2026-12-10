@@ -35,19 +35,14 @@ class ExactRecoveryTests(unittest.TestCase):
         self.assertEqual([record['exact_recovery'] for record in model.base_diagnostics_],
                          ['extended'] * model.M)
 
-    def test_standard_omits_new_keyword_for_older_dependencies(self):
-        def older_constructor(**parameters):
-            if 'exact_recovery' in parameters:
-                raise TypeError("unexpected keyword argument 'exact_recovery'")
-            return KernGDWD(**parameters)
-
+    def test_standard_exact_recovery_reaches_every_learner(self):
         model = self.model()
-        with patch('ensemble_dwd.estimator.KernGDWD', side_effect=older_constructor) as construct:
+        with patch('ensemble_dwd.estimator.KernGDWD', wraps=KernGDWD) as construct:
             model.fit(self.X, self.y)
         self.assertEqual(construct.call_count, model.M + 1)
         self.assertEqual(model.exact_recovery_, 'standard')
         for call in construct.call_args_list:
-            self.assertNotIn('exact_recovery', call.kwargs)
+            self.assertEqual(call.kwargs['exact_recovery'], 'standard')
 
     def test_extended_reaches_real_base_and_fresh_final_fits(self):
         for options in ({'kernel': 'linear'}, {'kernel': 'rbf'},

@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from sklearn.model_selection import ParameterGrid
@@ -44,6 +45,33 @@ def drive(surface, initial=None, config=None, max_stages=50):
 
 
 class AdaptivePolicyTests(unittest.TestCase):
+    def test_each_tie_score_is_subtracted_before_reading_its_tolerance(self):
+        events = []
+
+        class ObservedConfig(policy.AdaptiveSearchConfig):
+            def __getattribute__(self, name):
+                if name == 'tie_tol':
+                    events.append('tolerance')
+                return super().__getattribute__(name)
+
+        class ObservedScore(float):
+            def __rsub__(self, other):
+                events.append('subtract')
+                return super().__rsub__(other)
+
+        def read_score(results, index):
+            events.append('score')
+            return ObservedScore(results['mean_test_score'][index])
+
+        initial = grid()
+        rows = [(p, .75 if pair(p) == (4., 4.) else .5) for p in ParameterGrid(initial)]
+        config = ObservedConfig(refine=False, allow_boundary_plateau=False)
+        with patch.object(policy, 'score_value', read_score):
+            policy.next_search_stage(result(rows), initial, config)
+        # Validation and the configuration identity also read the tolerance.
+        first_score = events.index('score')
+        self.assertEqual(events[first_score:], ['score', 'subtract', 'tolerance'] * len(rows))
+
     def test_second_midpoint_peak_is_found_and_refined_repeatedly(self):
         def surface(p):
             regularization, gamma = pair(p)

@@ -53,23 +53,10 @@ The DWD release has a native wheel for standard x86-64 Windows CPython 3.12
 and a portable wheel for Python 3.11+. For a staged install or a local wheel
 build, see [the release recipes in `docs/dwd-compatibility.md`](docs/dwd-compatibility.md#staged-release-installation).
 
-### Install the tagged development pair
-
-Download [requirements-dev3.txt](docs/requirements-dev3.txt) and run this
-command from the directory containing the file in a fresh Python environment.
-
-```shell
-python -m pip install -r requirements-dev3.txt
-```
-
-Pip fetches DWD 2.0.3.dev3 and Ensemble 0.4.2.dev3 from their exact GitHub
-commits. The default DWD build requires a C compiler and linker. For a portable
-build, set `DWD_BUILD_ACCEL=0` in your environment before running pip.
-
 ### Install this checkout
 
-Development Ensemble 0.4.2.dev3 requires `dwd>=2.0.3.dev3,<2.1`. Place the
-matching DWD 2.0.3.dev3 checkout at `../dwd`. Run **one** of the following
+Development Ensemble 0.4.2.dev13 requires `dwd>=2.0.3.dev13`. Place the
+matching DWD 2.0.3.dev13 checkout at `../dwd`. Run **one** of the following
 from the Ensemble checkout root in your intended Python environment.
 
 The default DWD build needs a C compiler and linker (POSIX shell, PowerShell,
@@ -128,12 +115,65 @@ report whether each base fit met its stationarity tolerance. The last flag
 describes the final fit. A model can classify a digit correctly with that flag
 false. To see why a learner stopped, read its reported `termination_reason_`,
 for example `fitted.final_estimator_.termination_reason_`.
+A fit emits one `ConvergenceWarning` if learners exhaust `max_iter` before
+meeting the requested stopping criterion, or an optimizer reports stagnation
+with that criterion still unmet. The warning gives the affected base count
+and the final learner's status. Completing a deliberate `stopping="fixed"`
+budget is expected.
+
+For named pandas columns, the current development checkouts provide a column
+guard. Build the pair using [Install this checkout](#install-this-checkout)
+with the matching DWD source that contains `dwd/preprocessing.py`. Import
+the guard from DWD and put it before scaling.
+
+```python
+from dwd.preprocessing import NamedColumns
+
+model = Pipeline([("columns", NamedColumns()), ("scale", StandardScaler()),
+                  ("ensemble", EnsembleKernelDWD())])
+```
+
+Use this pipeline to fit and predict on raw DataFrames. Its first step rejects
+reordered or renamed columns before scaling. For distinct integer feature
+IDs, use `NamedColumns(labels="integer")`. Direct classifiers treat integer
+columns as positional. To load a saved guarded pipeline in a new process,
+install the same DWD and Ensemble DWD builds used for training.
+
+If joblib raises `OverflowError` recording cache metadata during a fit with
+`Pipeline(memory=...)`, pandas may be formatting categorical columns whose
+`RangeIndex` categories contain integer IDs outside the signed 64-bit range.
+For cached fitting or cached cross-validation, prepare the training columns
+before fitting and keep `NamedColumns(labels="integer")` before the scaler.
+
+```python
+import pandas as pd
+
+axis = X_train.columns
+X_train.columns = pd.Index([axis[i] for i in range(len(axis))], dtype=object, name=axis.name)
+```
+
+This preserves the exact feature IDs. Uncached fitting and prediction can
+use the original categorical columns in the fitted order.
 
 ## Choosing parameters
 
 Tune predictive settings by cross-validation on the training partition. Fit
 any learned preprocessing inside each training fold. Reserve the held-out
 partition for evaluating the selected pipeline.
+
+Report the stopping rule, tolerances and iteration cap with predictive results.
+A prespecified cap defines a reproducible fitting policy. If you select the cap
+for accuracy, tune it jointly with `lambd` on the training folds and use the
+selected policy for the final fit. To compare penalties after optimization,
+check stationarity for every base and final learner and verify that tighter
+precision preserves the conclusions on the same folds and base draws.
+
+With `M=5` and `theta=0.1`, a binary training fold with 90 rows of one class
+and 10 of the other supplies five disjoint blocks of ten. The single uniform
+draw has a 90.92% chance of producing at least one single-class block. In
+that case, the binary fit raises `IneligibleSubsetError` before training any
+base learner. For one-vs-one classification, use the two class counts for
+the pair within its training fold.
 
 | Parameter (default) | When to change it |
 | --- | --- |
@@ -146,7 +186,7 @@ partition for evaluating the selected pipeline.
 
 ## Guides and attribution
 
-The following paths are in the matching Ensemble 0.4.2.dev3 source checkout
+The following paths are in the matching Ensemble 0.4.2.dev13 source checkout
 or source distribution. When reading a detached wheel description, open the
 named files there, including the root `LICENSE` and `CITATION.cff`.
 

@@ -42,7 +42,7 @@ from tune_mnist import (positive_int, add_seed_arguments, seed_search_options,
                         add_confirmation_arguments, confirmation_search_options,
                         report_confirmation_options)
 from phase_threads import add_final_thread_argument, report_final_threads
-from search_support import data_fingerprint, new_run_directory, write_json_atomic
+from search_support import checkpoint_data_fingerprint, new_run_directory, write_json_atomic
 
 
 DIGITS = np.arange(10, dtype=np.int64)
@@ -149,9 +149,9 @@ def load_local_multiclass_data(path, train_size=6000, test_size=None, *, random_
         'archive_keys': {'training': [train_key, 'y_train'], 'test': [test_key, 'y_test']},
         'source_splits': {
             'training': {'rows': len(y_train), 'class_counts': class_counts(y_train),
-                         'fingerprint': data_fingerprint(X_train, y_train)},
+                         'fingerprint': checkpoint_data_fingerprint(np.ascontiguousarray(X_train), y_train)},
             'test': {'rows': len(y_test), 'class_counts': class_counts(y_test),
-                     'fingerprint': data_fingerprint(X_test, y_test)},
+                     'fingerprint': checkpoint_data_fingerprint(np.ascontiguousarray(X_test), y_test)},
         },
         'subsampling': {'random_state': random_state, 'requested_train_size': train_size,
                         'requested_test_size': test_size,

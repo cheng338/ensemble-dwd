@@ -8,6 +8,7 @@ from ensemble_dwd import _parallel_base, _validation, estimator
 
 @pytest.mark.parametrize("consumer, provider", [
     (_validation, "dwd.labels"),
+    (_validation, "dwd.preprocessing"),
     (estimator, "dwd.diagnostics"),
     (_parallel_base, "dwd.reporting"),
 ])

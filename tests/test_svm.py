@@ -109,6 +109,22 @@ class SVMMathematicalTests(unittest.TestCase):
                 assert_array_equal(model.predict(values), model.final_estimator_.predict(contiguous))
                 assert_array_equal(values, before)
 
+    def test_named_columns_are_checked_by_both_native_svc_prediction_paths(self):
+        import pandas as pd
+        X = pd.DataFrame(self.X, columns=[f"feature-{i}" for i in range(self.X.shape[1])])
+        model = self.model().fit(X, self.y)
+        assert_array_equal(model.feature_names_in_, X.columns)
+        query = X.iloc[:9]
+        for method in ("predict", "decision_function"):
+            with self.subTest(method=method):
+                call = getattr(model, method)
+                expected = getattr(model.final_estimator_, method)(query.to_numpy())
+                assert_array_equal(call(query), expected)
+                with self.assertRaisesRegex(ValueError, "same order"):
+                    call(query.iloc[:, ::-1])
+                with self.assertRaisesRegex(ValueError, "feature names"):
+                    call(query.rename(columns={"feature-0": "replacement"}))
+
     def test_manual_string_label_reconstruction_and_fresh_final_svc(self):
         subsets = fixed_subsets(self.y)
         bases, scores, distances, selected, final = manual_svc(

@@ -1,8 +1,12 @@
 """Explicit preprocessing choices for the local MNIST examples."""
+import sys
+
 import numpy as np
 from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from sklearn.preprocessing import StandardScaler
-from sklearn.utils.validation import check_is_fitted, validate_data
+from sklearn.utils.validation import check_array, check_is_fitted, validate_data
+
+from dwd.preprocessing import normalize_feature_frame
 
 
 class UnitPixelScaler(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
@@ -26,11 +30,24 @@ class UnitPixelScaler(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
             self.__dict__.pop(name, None)
 
     def _validate_pixels(self, X, *, reset):
+        pd = sys.modules.get('pandas')
+        is_frame = pd is not None and isinstance(X, pd.DataFrame)
+        if is_frame:
+            # Check column order before reading pixels, including from subclasses.
+            validate_data(self, normalize_feature_frame(X, names_only=True), reset=reset,
+                          skip_check_array=True)
+            if reset and hasattr(self, 'feature_names_in_'):
+                self.feature_names_in_ = self.feature_names_in_.copy()
         raw = np.asarray(X)
         if raw.dtype.kind not in 'iuf':
             raise ValueError('Pixels must be a dense array of real integer or floating values.')
-        array = validate_data(self, X, reset=reset, dtype=None, copy=False,
-                              accept_sparse=False, ensure_all_finite=True)
+        if is_frame:
+            array = check_array(X, dtype=None, estimator=self, input_name='X')
+            if array.shape[1] != self.n_features_in_:
+                raise ValueError('Converted pixel width differs from the fitted feature count.')
+        else:
+            array = validate_data(self, X, reset=reset, dtype=None, copy=False,
+                                  accept_sparse=False, ensure_all_finite=True)
         upper = 255.0 if self.input_range == '0-255' else 1.0
         if array.min() < 0.0 or array.max() > upper:
             raise ValueError('Pixels fall outside declared input_range=' + self.input_range)

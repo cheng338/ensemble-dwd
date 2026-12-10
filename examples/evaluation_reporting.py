@@ -6,6 +6,7 @@ describe observed learner records, not a replacement for measured pipeline time.
 from collections import Counter
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+from inspect import getattr_static
 from itertools import chain, repeat
 import json
 import math
@@ -18,7 +19,7 @@ from joblib import hash as parameter_hash
 
 from dwd.label_reporting import (
     comparison_witnesses, exact_label_matches, exact_numeric_operands, is_numeric_label,
-    reporting_label_views, temporal_class_key,
+    reporting_label_views, temporal_class_key, text_label_base,
 )
 from dwd.labels import comparison_labels, prepare_classification_target
 from ensemble_dwd._validation import _class_mask, _label_value
@@ -69,17 +70,29 @@ def summarize_eligibility(records, *, candidate_count, seed_count):
     return result
 
 
+def plain_final_step(steps):
+    """Inspect a plain steps sequence without calling fitted accessors or container hooks."""
+    if (type(steps) is list or type(steps) is tuple) and steps:
+        step = steps[-1]
+        if (type(step) is list or type(step) is tuple) and len(step) == 2 and type(step[0]) is str:
+            return step
+    return None
+
+
 def pipeline_terminal(estimator):
     """Follow the final steps of sklearn pipelines and retain their parameter path."""
     from sklearn.pipeline import Pipeline
 
     path = []
     visited = set()
-    while isinstance(estimator, Pipeline) and estimator.steps:
+    while issubclass(type(estimator), Pipeline):
+        step = plain_final_step(getattr_static(estimator, 'steps', None))
+        if step is None:
+            break
         if id(estimator) in visited:
             raise ValueError('A pipeline contains itself in its final-step chain.')
         visited.add(id(estimator))
-        name, estimator = estimator.steps[-1]
+        name, estimator = step
         path.append(name)
     return estimator, path
 
@@ -89,8 +102,8 @@ def ensemble_parameter_path(estimator):
     from ensemble_dwd import OvOClassifier
 
     terminal, path = pipeline_terminal(estimator)
-    if isinstance(terminal, OvOClassifier):
-        binary, pair_path = pipeline_terminal(terminal.estimator)
+    if type(terminal) is OvOClassifier:
+        binary, pair_path = pipeline_terminal(getattr_static(terminal, 'estimator', None))
         return binary, [*path, 'estimator', *pair_path], terminal
     return terminal, path, None
 
@@ -124,7 +137,7 @@ def dwd_stopping_profile(estimator, *, seeds=None, seed_parameter=None):
     from search_support import json_safe
 
     binary, seed_path, ovo = ensemble_parameter_path(estimator)
-    if not isinstance(binary, EnsembleKernelDWD):
+    if type(binary) is not EnsembleKernelDWD:
         return None
     profile = dict(ovo=ovo is not None, M=binary.M, stopping=binary.stopping, max_iter=binary.max_iter,
                    tol=binary.tol, obj_tol=binary.obj_tol)
@@ -239,41 +252,44 @@ def refit_stationarity(model, diagnostics):
 def _report_input(value):
     if type(value) is np.ndarray:
         if value.dtype.kind != 'O':
-            return value, value.ravel, None
+            # StringDType can expose a custom scalar as its missing marker.
+            target = comparison_labels(value)
+            return target, value.ravel, *_label_families(target)
         if value.ndim == 1 and value.size and isinstance(value[0], (str, bytes)):
-            families = _label_families(value)
+            families, custom_text = _label_families(value)
             if families <= {'bytes', 'text'}:
-                return value, value.ravel, families
+                return value, value.ravel, families, custom_text
     target, original_rows = reporting_label_views(value)
-    return target, original_rows, None
+    target = comparison_labels(target)
+    return target, original_rows, *_label_families(target)
 
 
 def _label_families(values):
     kind = values.dtype.kind
     if kind != 'O':
         if kind in 'UT':
-            return {'text'}
+            return {'text'}, False
         if kind == 'S':
-            return {'bytes'}
+            return {'bytes'}, False
         if kind in 'Mm':
-            return {'native time'}
-        return {'number'} if kind in 'biuf' else {'other'}
+            return {'native time'}, False
+        return ({'number'} if kind in 'biuf' else {'other'}), False
     # Boxed Python strings are common. A type-identity scan avoids running
     # scalar hooks or building the same family set for every row.
-    if values.size and type(values[0]) is str and all(map(is_, map(type, values), repeat(str))):
-        return {'text'}
+    if values.size and type(values.flat[0]) is str and all(map(is_, map(type, values.flat), repeat(str))):
+        return {'text'}, False
     families = set()
+    custom_text = False
     temporal_types = {id(date), id(datetime), id(timedelta)}
     pd = modules.get('pandas')
     if pd is not None:
         temporal_types.update((id(pd.Timestamp), id(pd.Timedelta), id(type(pd.NaT))))
-    for value in values:
+    for value in values.flat:
         if value is None:
             families.add('none')
-        elif isinstance(value, str):
-            families.add('text')
-        elif isinstance(value, bytes):
-            families.add('bytes')
+        elif isinstance(value, (str, bytes)):
+            families.add('text' if isinstance(value, str) else 'bytes')
+            custom_text = custom_text or text_label_base(value) is None
         elif type(value) is np.datetime64 or type(value) is np.timedelta64:
             families.add('native time')
         elif id(type(value)) in temporal_types:
@@ -285,7 +301,7 @@ def _label_families(values):
             families.add('number')
         else:
             families.add('other')
-    return families
+    return families, custom_text
 
 
 def _mixed_report_classes(actual, predicted, *, compare=exact_label_matches, identify=None):
@@ -418,7 +434,7 @@ def _object_temporal_classes(actual, predicted, families, pd):
         # Ignore the missing marker's type. Keep types of all finite values,
         # including aliases whose class representative has a different type.
         samples = {id(type(v)): v for v in rows if not missing(v)}
-        display_families = _label_families(np.fromiter(samples.values(), dtype=object, count=len(samples)))
+        display_families, _ = _label_families(np.fromiter(samples.values(), dtype=object, count=len(samples)))
     if all(id(labels[i]) in keys for i in order):
         order.sort(key=lambda i: keys[id(labels[i])])
     elif 'custom time' in display_families and display_families <= {'Python time', 'custom time'}:
@@ -449,6 +465,11 @@ def _temporal_report_labels(values, families, missing_class):
         labels = [temporal_value(i) for i in range(len(values))]
     if families == {'native time'} or len(labels) < 2:
         return labels
+    return _distinct_report_labels(values, labels, 'temporal', typed_value=temporal_value)
+
+
+def _distinct_report_labels(values, labels, domain, *, typed_value=None):
+    """Disambiguate JSON labels only when different comparison classes require it."""
     from search_support import json_safe
 
     def encoded(value):
@@ -461,14 +482,17 @@ def _temporal_report_labels(values, families, missing_class):
     for indices in collisions:
         for i in indices:
             value = values[i]
+            payload = labels[i] if typed_value is None else typed_value(i)
+            if isinstance(payload, bytes):
+                payload = {'hex': bytes.__getitem__(payload, slice(None)).hex()}
             labels[i] = {'type': type(value).__module__ + '.' + type(value).__qualname__,
-                         'value': temporal_value(i)}
+                         'value': payload}
     if collisions and len(set(map(encoded, labels))) != len(labels):
-        raise ValueError('Distinct temporal classes cannot be represented by distinct published report labels.')
+        raise ValueError(f'Distinct {domain} classes cannot be represented by distinct published report labels.')
     return labels
 
 
-def classification_report(actual, predicted):
+def classification_report(actual, predicted, *, expected_accuracy=None):
     """Compute secondary metrics from one existing set of class predictions.
 
     Balanced accuracy is the mean recall over classes present in ``actual``.
@@ -488,11 +512,12 @@ def classification_report(actual, predicted):
     """
     same_input = actual is predicted
     actual_input = _report_input(actual)
-    actual, actual_rows, actual_families = actual_input
-    predicted, predicted_rows, predicted_families = actual_input if same_input else _report_input(predicted)
+    actual, actual_rows, actual_families, actual_custom_text = actual_input
+    predicted, predicted_rows, predicted_families, predicted_custom_text = (
+        actual_input if same_input else _report_input(predicted))
     if actual.ndim != 1 or actual.shape != predicted.shape or not actual.size:
         raise ValueError('Classification reporting requires equal nonempty 1D labels.')
-    families = (actual_families or _label_families(actual)) | (predicted_families or _label_families(predicted))
+    families = actual_families | predicted_families
     missing_class = None
     temporal = {'native time', 'Python time', 'custom time'}
     custom_time = bool(families & {'custom time', 'other', 'none'})
@@ -508,8 +533,8 @@ def classification_report(actual, predicted):
     else:
         if families & temporal and families - temporal and not custom_time:
             raise ValueError('Temporal reporting requires temporal labels on both sides.')
-        class_operands, actual, predicted = _ordered_report_classes(actual, predicted)
-        labels = class_operands
+        labels, class_operands, actual, predicted = _ordered_report_classes(
+            actual, predicted, actual_rows, predicted_rows, families, actual_custom_text or predicted_custom_text)
     rows = []
     for i, label in enumerate(labels):
         representative = class_operands[i:i + 1]
@@ -524,26 +549,54 @@ def classification_report(actual, predicted):
     matches = actual == predicted
     if missing_class is not None:
         matches &= actual != missing_class
+    n = len(actual)
+    correct = int(np.count_nonzero(matches))
+    if (sum(r['support'] for r in rows) != n or sum(r['predicted_count'] for r in rows) != n
+            or sum(r['correct'] for r in rows) != correct):
+        raise ValueError('Per-class counts do not partition the observed and predicted labels.')
+    accuracy = correct / n
+    if expected_accuracy is not None and accuracy != expected_accuracy:
+        raise ValueError('Per-class membership disagrees with the held-out accuracy scorer.')
     return {'schema': 1, 'n_samples': len(actual),
-            'accuracy': float(np.mean(matches)),
+            'accuracy': accuracy,
             'balanced_accuracy': float(np.mean([row['recall'] for row in rows if row['support']])),
             'per_class': rows, 'role': 'descriptive_only; ordinary accuracy selects candidates'}
 
 
-def _ordered_report_classes(actual, predicted):
-    actual, predicted = comparison_labels(actual), comparison_labels(predicted)
+def _ordered_report_classes(actual, predicted, actual_rows, predicted_rows, families, custom_text):
     dtype = np.result_type(actual.dtype, predicted.dtype)
     if dtype.kind == 'f' and any(v.dtype.kind in 'iu' and
             np.iinfo(v.dtype).bits > np.finfo(dtype).nmant + 1 for v in (actual, predicted)):
         # The common float cannot represent every integer in the source dtype.
         dtype = object
     joined = np.concatenate((actual, predicted), dtype=dtype)
-    if joined.dtype.kind == 'O' and actual.dtype.kind in 'biufO' and predicted.dtype.kind in 'biufO':
+    if joined.dtype.kind == 'O' and families == {'number'}:
         exact = exact_numeric_operands(joined)
         if exact is not None:
             joined = exact
             actual, predicted = joined[:len(actual)], joined[len(actual):]
-    return np.unique(joined), actual, predicted
+        else:
+            # Concatenation into object storage boxes native integers as
+            # Python ints, which can change a custom class ID's equality.
+            # Compare the original operands before assigning any class codes.
+            truth = actual_rows()
+            guesses = truth if actual_rows is predicted_rows else predicted_rows()
+            representatives, actual, predicted = _mixed_report_classes(truth, guesses)
+            labels = _distinct_report_labels(
+                representatives, list(map(_label_value, representatives)), 'numeric')
+            return labels, np.arange(len(labels)), actual, predicted
+    elif joined.dtype.kind == 'O' and (custom_text or not families <= {'text', 'bytes'}):
+        # Object comparison against a native text array boxes its elements.
+        # Use those represented scalar operands for both class membership and
+        # the paired comparison, independently of their sorting methods.
+        n = len(actual)
+        representatives, truth, guesses = _mixed_report_classes(joined[:n], joined[n:])
+        if not np.array_equal(truth == guesses, actual == predicted):
+            raise ValueError('The paired comparisons do not agree with disjoint report classes.')
+        labels = _distinct_report_labels(representatives, list(map(_label_value, representatives)), 'scalar')
+        return labels, np.arange(len(labels)), truth, guesses
+    labels = np.unique(joined)
+    return labels, labels, actual, predicted
 
 
 def selection_composition(diagnostics, y):

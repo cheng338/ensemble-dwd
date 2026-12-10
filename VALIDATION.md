@@ -1,6 +1,6 @@
 # ensemble-dwd validation
 
-The [package metadata](pyproject.toml) requires `dwd>=2.0.3.dev3,<2.1`.
+The [package metadata](pyproject.toml) requires `dwd>=2.0.3.dev13`.
 The [wheel hash lock](requirements-dwd.txt) identifies the native Windows and
 portable DWD 2.0.2 wheels for Ensemble DWD 0.4.1. Results below
 apply to the artifacts and workloads named in each entry.

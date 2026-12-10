@@ -68,7 +68,7 @@ class ConfirmationWorkflowTests(unittest.TestCase):
 
     def execute(self, folder, *, enabled=True, confirmation=None, resume=False,
                 seeds=(7, 13), refit_seed=97, reuse=True, jobs=1, grid=None,
-                original_hold=False, pipeline=None):
+                original_hold=False, pipeline=None, checkpointing=True):
         grid = self.grid if grid is None else grid
         review = ({'state': 'needs_review', 'reasons': ['controlled coefficient hold'],
                    'stopping_reason': 'controlled coefficient hold'}
@@ -83,12 +83,35 @@ class ConfirmationWorkflowTests(unittest.TestCase):
                 self.pipeline if pipeline is None else pipeline, grid, self.X, self.y, self.test_X, self.test_y,
                 self.folds, folder, config=self.config, resume=resume, jobs=jobs,
                 numerical_confirmation=(self.confirmation if confirmation is None else confirmation)
-                if enabled else None, reuse_equivalent_folds=reuse, **seed_options)
+                if enabled else None, reuse_equivalent_folds=reuse, checkpointing=checkpointing, **seed_options)
 
     @staticmethod
     def receipts(folder):
         return {path.name: json.loads(path.read_text(encoding='utf-8'))['payload']
                 for path in (folder / 'cv-checkpoints/folds').glob('*.json')}
+
+    def test_confirmation_and_final_replay_retain_coefficient_precision(self):
+        self.grid['ensemble__gamma'] = [np.float16(.5)]
+        self.grid['ensemble__theta'] = [np.float16(.5)]
+        for checkpointing in (False, True):
+            folder = new_run_directory(self.root / str(checkpointing))
+            for resume in ((False, True) if checkpointing else (False,)):
+                result = self.execute(folder, reuse=False, checkpointing=checkpointing, resume=resume)
+                report = result['numerical_confirmation']
+                self.assertEqual(report['state'], 'stable')
+                for item in report['shortlist']:
+                    self.assertIs(type(item['parameters']['ensemble__gamma']), np.float16)
+                    self.assertIs(type(item['parameters']['ensemble__theta']), np.float16)
+                for scores in report['cv_results'].values():
+                    for parameters in scores['params']:
+                        self.assertIs(type(parameters['ensemble__gamma']), np.float16)
+                        self.assertIs(type(parameters['ensemble__theta']), np.float16)
+                summary = report['checkpoint_summary' if checkpointing else 'stage_summary']
+                for parameters in summary['seed_results']['candidate_params']:
+                    self.assertIs(type(parameters['ensemble__theta']), np.float16)
+                self.assertIs(type(result['refit']['parameters']['ensemble__gamma']), np.float16)
+                if not resume:
+                    self.assertIs(type(result['model'].named_steps['ensemble'].gamma), np.float16)
 
     def test_stable_confirmation_preserves_original_selection_budget_and_final_seed(self):
         folder = new_run_directory(self.root / 'stable')

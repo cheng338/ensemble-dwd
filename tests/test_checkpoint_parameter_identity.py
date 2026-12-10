@@ -1,16 +1,22 @@
 """Type-preserving checkpoint identities and real subset-rounding regressions."""
+from collections.abc import Sequence
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from runtime_test_support import synthetic_runtime
 from sklearn.base import clone
+from sklearn.compose import ColumnTransformer, make_column_selector
 from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier
 
 from ensemble_dwd import EnsembleKernelSVM
 
@@ -18,6 +24,81 @@ EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 if str(EXAMPLES) not in sys.path:
     sys.path.insert(0, str(EXAMPLES))
 import cv_checkpoint as checkpoint
+
+
+@pytest.mark.parametrize('container', ['array', 'index', 'series', 'categorical-index', 'extension'])
+def test_legacy_column_selector_transport(container, tmp_path):
+    import tune_mnist
+    pd = pytest.importorskip('pandas')
+    make = {'array': lambda v: np.array([v], dtype=object),
+            'index': lambda v: pd.Index([v], dtype=object),
+            'series': lambda v: pd.Series([v], dtype=object),
+            'categorical-index': lambda v: pd.CategoricalIndex(pd.Index([v], dtype=object)),
+            'extension': lambda v: pd.array([v], dtype=object)}[container]
+    y = np.tile([0, 1], 6)
+    X = pd.DataFrame(np.column_stack((y, np.zeros_like(y))), columns=['signal\0', 'signal'])
+    folds = [(np.arange(6), np.arange(6, 12)), (np.arange(6, 12), np.arange(6))]
+
+    def run(value, directory):
+        (directory / 'failures').mkdir(parents=True)
+        select = ColumnTransformer([('values', 'passthrough', make(value))])
+        model = Pipeline([('select', select), ('model', DecisionTreeClassifier(random_state=3))])
+        return tune_mnist.run_search_workflow(model, {}, X, y, X, y, folds, directory, jobs=2,
+                                              verbose=0, selection_review=lambda p: ['CV control'])
+
+    with pytest.raises(ValueError, match='trailing NUL'):
+        run(np.str_('signal\0'), tmp_path / 'bad')
+    assert not (tmp_path / 'bad' / 'run.json').exists()
+    # Older sklearn versions reject some pandas extension dtypes as selectors
+    # even when the scalar is a built-in string. Preserve the provider's result.
+    direct = ColumnTransformer([('values', 'passthrough', make('signal\0'))])
+    try:
+        direct.fit_transform(X)
+    except TypeError as provider_error:
+        with pytest.raises(TypeError) as workflow_error:
+            run('signal\0', tmp_path / 'valid')
+        assert str(workflow_error.value) == str(provider_error)
+    else:
+        valid = run('signal\0', tmp_path / 'valid')
+        assert valid['selection']['mean_cv_accuracy'] == 1.
+
+
+@pytest.mark.parametrize('compile_pattern', [False, True], ids=['literal', 'compiled'])
+@pytest.mark.parametrize('jobs', [1, 2])
+def test_legacy_builtin_selector_validates_the_original_pattern(tmp_path, compile_pattern, jobs):
+    import tune_mnist
+    pd = pytest.importorskip('pandas')
+    y = np.tile([0, 1], 6)
+    columns = pd.Index(['signal_noise', 'signal\0target'], dtype=object)
+    X = pd.DataFrame(np.column_stack((np.zeros_like(y), y)), columns=columns)
+    folds = [(np.arange(6), np.arange(6, 12)), (np.arange(6, 12), np.arange(6))]
+
+    def run(pattern, name):
+        folder = tmp_path / name
+        (folder / 'failures').mkdir(parents=True)
+        selector = make_column_selector(re.compile(pattern) if compile_pattern else pattern)
+        # Truncating the pattern admits the constant column ahead of the signal.
+        model = Pipeline([('match', ColumnTransformer([('cols', 'passthrough', selector)])),
+                          ('first', ColumnTransformer([('col', 'passthrough', [0])])),
+                          ('model', DecisionTreeClassifier(random_state=3))])
+        return tune_mnist.run_search_workflow(model, {}, X, y, X, y, folds, folder, jobs=jobs,
+                                              verbose=0, selection_review=lambda p: ['CV control'])
+
+    unsafe = np.str_('signal\0')
+    with pytest.raises(ValueError, match='trailing NUL'):
+        run(unsafe, 'rejected')
+    assert not (tmp_path / 'rejected' / 'run.json').exists()
+    assert run(str.__str__(unsafe), 'valid')['selection']['mean_cv_accuracy'] == 1.
+
+
+def test_transport_checks_builtin_selector_dtype_filters_and_slice_bounds():
+    unsafe = np.str_('int64\0')
+    for selector in (make_column_selector(dtype_include=[unsafe]),
+                     make_column_selector(dtype_exclude={unsafe}), slice(unsafe, None)):
+        with pytest.raises(checkpoint.CheckpointError, match='trailing NUL'):
+            checkpoint.check_parameter_transport(selector)
+    checkpoint.check_parameter_transport(make_column_selector(dtype_include=['int64']))
+    checkpoint.check_parameter_transport(slice('label\0', None))
 
 
 class CustomFloat(float):
@@ -56,6 +137,21 @@ class CustomPath(type(Path())):
     pass
 
 
+class ChangingChoices(Sequence):
+    def __init__(self, first, later):
+        self.first, self.later = first, later
+        self.reads = 0
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, index):
+        if index != 0:
+            raise IndexError(index)
+        self.reads += 1
+        return self.first if self.reads == 1 else self.later
+
+
 class ParameterEncodingTests(unittest.TestCase):
     def assert_distinct(self, left, right):
         encoded_left, encoded_right = checkpoint._stable(left), checkpoint._stable(right)
@@ -83,6 +179,28 @@ class ParameterEncodingTests(unittest.TestCase):
         # A custom estimator may iterate a dictionary in insertion order.
         self.assert_distinct({'b': 2, 'a': 1}, {'a': 1, 'b': 2})
 
+    def test_string_payloads_and_keys_survive_checkpoint_json(self):
+        separate, combined = '\ud83d\ude00', '\U0001f600'
+        for left, right in ((separate, combined), ({separate: 1}, {combined: 1}),
+                            (np.str_(separate + '\0'), np.str_(combined + '\0'))):
+            self.assert_distinct(left, right)
+        for value in (separate, combined, {separate: 1, combined: 2},
+                      np.str_('name\0'), np.str_(separate + '\0')):
+            encoded = checkpoint._stable(value)
+            self.assertEqual(json.loads(checkpoint._canonical(encoded)), encoded)
+        self.assertEqual(checkpoint._stable(np.str_('name\0'))[-1], 'name\0')
+        self.assertEqual(checkpoint._stable({combined: combined}),
+                         ['dict', [[combined, ['str', combined]]]])
+
+    def test_transport_check_handles_cyclic_object_parameter_containers(self):
+        values = np.empty(2, dtype=object)
+        values[0] = {'again': values}
+        values[1] = 'keep\0'
+        checkpoint.check_parameter_transport(values)
+        values[1] = np.str_('keep\0')
+        with self.assertRaisesRegex(checkpoint.CheckpointError, 'trailing NUL'):
+            checkpoint.check_parameter_transport(values)
+
     def test_dictionary_cannot_impersonate_an_encoded_array(self):
         values = np.array([1., 2., 3.])
         legacy_array_tag = {'array': checkpoint.array_fingerprint(values)}
@@ -91,16 +209,20 @@ class ParameterEncodingTests(unittest.TestCase):
         self.assert_distinct(values, deepcopy(checkpoint._stable(values)))
 
     def test_array_layout_and_dtype_remain_part_of_identity(self):
-        values = np.arange(12, dtype=np.float64).reshape(3, 4)
+        values = np.arange(12, dtype=np.float64).reshape(3, 4).copy()
+        # The two owners have equal values, dtype, strides and array flags.
+        self.assertEqual(checkpoint._stable(values), checkpoint._stable(values.copy()))
+        # An estimator can inspect .base even for a contiguous, equal-valued view.
+        self.assert_distinct(values, values.view())
         self.assert_distinct(values, np.asfortranarray(values))
-        self.assert_distinct(values[:, ::2], values[:, ::2].copy())
+        self.assert_distinct(values[:, ::2], values[:, ::2].copy().view())
+        self.assert_distinct(values.view(), values.view(np.int64))
         self.assert_distinct(values, values.astype(np.float32))
         # Windows can give these dtypes identical strings and byte layouts.
         self.assert_distinct(values, values.astype(np.longdouble))
         readonly = values.copy()
         readonly.setflags(write=False)
         self.assert_distinct(values, readonly)
-        self.assertEqual(checkpoint._stable(values), checkpoint._stable(values.copy()))
 
     def test_longdouble_is_finite_repeatable_and_preserves_signed_zero(self):
         value = np.longdouble(np.finfo(np.longdouble).max)
@@ -254,6 +376,101 @@ class CheckpointParameterIdentityTests(unittest.TestCase):
         changed = clone(self.model).set_params(theta=self.plain_theta)
         with self.assertRaises(checkpoint.CheckpointError), self.session(resume=True, estimator=changed):
             pass
+
+    def test_trailing_nul_numpy_parameter_rejected_before_base_clone(self):
+        label = np.str_('keep\0')
+        model = Pipeline([('select', ColumnTransformer([(label, 'passthrough', [0])])),
+                          ('model', DecisionTreeClassifier(random_state=1))])
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs), patch.object(checkpoint, 'clone') as clone_model:
+                with self.assertRaisesRegex(checkpoint.CheckpointError, r'trailing NUL.*str\.__str__'):
+                    self.session(estimator=model, jobs=jobs)
+                clone_model.assert_not_called()
+        self.assertFalse((self.base / 'run/cv-checkpoints').exists())
+
+    def test_grid_transport_checks_nested_values_before_any_candidate_clone(self):
+        label = np.str_('keep\0')
+        plain = str.__str__(label)
+        transforms = [('keep', 'passthrough', [0])]
+        model = Pipeline([('select', ColumnTransformer(transforms, transformer_weights={'keep': 0.})),
+                          ('model', DecisionTreeClassifier(random_state=1))])
+        valid = [(plain, 'passthrough', [0])]
+        bad = [(label, 'passthrough', [0])]
+        # Metadata-only text survives the JSON round trip without cloning.
+        options = dict(estimator=model, provenance={'note': label})
+        with self.session(**options):
+            pass
+        for jobs in (1, 2):
+            with self.session(resume=True, jobs=jobs, **options) as store:
+                with patch.object(checkpoint, 'clone') as clone_model:
+                    for grid in ({'select__transformers': [valid, bad]},
+                                 {'select': [ColumnTransformer(bad)]}):
+                        with self.subTest(jobs=jobs, parameter=next(iter(grid))):
+                            with self.assertRaisesRegex(checkpoint.CheckpointError, 'trailing NUL'):
+                                store.search(grid)
+                    clone_model.assert_not_called()
+                self.assertFalse(list((store.folder / 'folds').glob('*.json')))
+        with self.session(resume=True, **options) as store:
+            result = store.search({'select__transformers': [valid]})
+            self.assertEqual(result.cv_results_['mean_test_score'].tolist(), [1.])
+        with self.session(resume=True, jobs=2, **options) as store:
+            self.assertEqual(store.search({'select__transformers': [valid]}).checkpoint_summary_['reused_folds'], 2)
+
+    def test_adaptive_grid_rejects_unsafe_text_before_final_preflight_or_cv(self):
+        import adaptive_search
+        grid = {'ensemble__lambd': [1.], 'ensemble__gamma': [1.],
+                'select__transformers': [[('keep', 'passthrough', [0])],
+                                         [(np.str_('keep\0'), 'passthrough', [0])]]}
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs), patch.object(adaptive_search, 'preflight_final_native_threads') as preflight:
+                with self.assertRaisesRegex(checkpoint.CheckpointError, 'trailing NUL'):
+                    adaptive_search.run_adaptive_search(self.model, grid, self.X, self.y,
+                                                        self.X, self.y, self.folds, self.base, jobs=jobs)
+                preflight.assert_not_called()
+        self.assertFalse((self.base / 'cv-checkpoints').exists())
+
+    def test_search_uses_the_materialized_grid_choices_it_checked(self):
+        model = Pipeline([('select', ColumnTransformer([], transformer_weights={'keep': 0.})),
+                          ('model', DecisionTreeClassifier(random_state=1))])
+        valid = [('keep\0', 'passthrough', [0])]
+        unsafe = [(np.str_('keep\0'), 'passthrough', [0])]
+        with self.session(estimator=model) as store:
+            choices = ChangingChoices(unsafe, valid)
+            with self.assertRaisesRegex(checkpoint.CheckpointError, 'trailing NUL'):
+                store.search({'select__transformers': choices})
+            self.assertEqual(choices.reads, 1)
+            self.assertFalse(list((store.folder / 'folds').glob('*.json')))
+            choices = ChangingChoices(valid, unsafe)
+            result = store.search({'select__transformers': choices})
+            self.assertEqual(choices.reads, 1)
+            self.assertEqual(result.cv_results_['mean_test_score'].tolist(), [1.])
+
+    def test_legacy_search_checks_actual_conditional_grid_choices_before_cv(self):
+        import tune_mnist
+        model = Pipeline([('select', ColumnTransformer([], transformer_weights={'keep': 0.})),
+                          ('model', DecisionTreeClassifier(random_state=1))])
+        valid = [('keep\0', 'passthrough', [0])]
+        unsafe = [(np.str_('keep\0'), 'passthrough', [0])]
+        def run(grid, name, jobs):
+            folder = self.base / name
+            (folder / 'failures').mkdir(parents=True)
+            return tune_mnist.run_search_workflow(
+                model, grid, self.X, self.y, self.X, self.y, self.folds, folder, jobs=jobs,
+                verbose=0, selection_review=lambda params: ['Stop after the CV control.'])
+
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs):
+                choices = ChangingChoices(unsafe, valid)
+                folder = 'rejected-' + str(jobs)
+                with self.assertRaisesRegex(ValueError, 'trailing NUL'):
+                    run([{'select__transformers': [valid]}, {'select__transformers': choices}], folder, jobs)
+                self.assertEqual(choices.reads, 1)
+                self.assertFalse((self.base / folder / 'run.json').exists())
+                choices = ChangingChoices(valid, unsafe)
+                result = run([{'select__transformers': choices},
+                              {'select__transformers': [[('keep', 'passthrough', [0])]]}], 'valid-' + str(jobs), jobs)
+                self.assertEqual(choices.reads, 1)
+                self.assertEqual(result['coarse_search'].cv_results_['mean_test_score'].tolist(), [1., .5])
 
     def test_type_only_provenance_changes_reject_resume(self):
         pairs = [(1, True), (1, np.int64(1)), (.5, np.float64(.5)),

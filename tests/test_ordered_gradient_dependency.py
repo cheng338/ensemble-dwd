@@ -27,8 +27,6 @@ _TIMING_FIELDS = frozenset({
 @pytest.fixture
 def ordered(monkeypatch):
     name = 'dwd._ordered_gradient_reduction'
-    if importlib.util.find_spec(name) is None:
-        pytest.skip('This check requires the paired development DWD dependency.')
     # Production loads the facade from the feature helper, whose owner and
     # original callback tokens must already exist when the facade is imported.
     importlib.import_module('dwd._linear_feature_diagnostics')

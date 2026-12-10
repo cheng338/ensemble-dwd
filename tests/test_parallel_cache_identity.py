@@ -208,7 +208,8 @@ class ParallelCacheIdentityTests(unittest.TestCase):
             return original(child, *args, **kwargs)
 
         # 129 + 1 - 128 is two. Only the reported topology is synthetic.
-        with patch('joblib._parallel_backends.cpu_count', return_value=129), \
+        with patch('dwd.runtime._affinity_cpu_count', return_value=129), \
+                patch('dwd.runtime._joblib_cpu_count', return_value=129), \
                 parallel_config(backend='threading', n_jobs=count), patch.object(KernGDWD, 'fit', fitted):
             self.assertEqual(kernel_jobs({}), 2)
             self.assertEqual(kernel_jobs({}, private_base=True), 1)
@@ -218,6 +219,27 @@ class ParallelCacheIdentityTests(unittest.TestCase):
         self.assertEqual(len(observed), 2)
         self.assertEqual(len(set(observed)), 2)
         self.assertIs(type(model.kernel_kws['n_jobs']), np.int8)
+
+    def test_relative_kernel_cache_tracks_the_process_cpu_budget(self):
+        with parallel_config(backend='threading', n_jobs=-1), \
+                patch.dict('os.environ', LOKY_MAX_CPU_COUNT='4'), \
+                patch('dwd.runtime._joblib_cpu_count', return_value=4), \
+                patch('dwd.runtime._affinity_cpu_count', return_value=1) as affinity:
+            for bases in (1, 2):
+                options = dict(kernel='laplacian', kernel_kws={'n_jobs': -1}, base_jobs=bases)
+                with self.subTest(base_jobs=bases):
+                    affinity.return_value = 1
+                    self.assertEqual(kernel_jobs({}), 1)
+                    single = self.model(**options).fit(self.X, self.y)
+                    self.assertFalse(single.cache_hit_)
+                    self.assertTrue(self.model(**options).fit(self.X, self.y).cache_hit_)
+                    affinity.return_value = 2
+                    self.assertEqual(kernel_jobs({}), 2)
+                    self.assertEqual(kernel_jobs({}, private_base=True), 1)
+                    wider = self.model(**options).fit(self.X, self.y)
+                    self.assertFalse(wider.cache_hit_)
+                    self.assertNotEqual(single.cache_key_, wider.cache_key_)
+                    self.assertTrue(self.model(**options).fit(self.X, self.y).cache_hit_)
 
     def test_overridden_stock_backend_retains_its_own_integer_protocol(self):
         backend = ThreadingBackend()

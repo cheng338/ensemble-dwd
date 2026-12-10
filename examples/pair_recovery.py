@@ -18,7 +18,7 @@ from dwd.gen_kern_dwd import KernGDWD
 from dwd.kernel_state import dense_training_basis_matches_v1, kernel_fit_comparison_sha256_v1
 from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
 from ensemble_dwd.multiclass import _fit_pair
-from search_support import CandidateEvaluator, data_fingerprint, json_safe
+from search_support import CandidateEvaluator, checkpoint_data_fingerprint, feature_view, feature_schema_sha256, json_safe
 from _pair_store import PairStore, StoreMismatch, digest, _read_envelope
 import _pair_store
 from mnist_preprocessing import UnitPixelScaler
@@ -62,8 +62,14 @@ def snapshot(value):
     if isinstance(value, np.generic):
         return {'numpy_scalar': str(value.dtype), 'value': str(value)}
     if isinstance(value, BaseEstimator):
+        state = vars(value)
+        if type(value) in (StandardScaler, UnitPixelScaler) and 'feature_names_in_' in state:
+            names = state['feature_names_in_']
+            if not all(type(name) is str for name in names):
+                raise StoreMismatch('Unsupported fitted scaler feature names')
+            state = {**state, 'feature_names_in_': {'sha256': feature_schema_sha256(names)}}
         return {'class': type(value).__module__ + '.' + type(value).__qualname__,
-                'state': {name: snapshot(item) for name, item in vars(value).items()}}
+                'state': {name: snapshot(item) for name, item in state.items()}}
     if isinstance(value, dict):
         return {name: snapshot(item) for name, item in value.items() if name not in VOLATILE_TIMERS}
     if isinstance(value, (list, tuple)):
@@ -204,10 +210,10 @@ class FoldContext:
                        'task_sha256': self.task, 'parameters': cp._stable(self.parameters),
                        'fold': self.fold, 'runtime': self.runtime, 'config': self.config,
                        'candidate': cp._stable(model),
-                       'raw_training_data': data_fingerprint(self.X[self.train], self.y[self.train]),
+                       'raw_training_data': checkpoint_data_fingerprint(feature_view(self.X, self.train), self.y[self.train]),
                        'training_rows': array_identity(self.train),
                        'validation_rows': array_identity(self.validation),
-                       'transformed_data': data_fingerprint(transformed, self.y[self.train]),
+                       'transformed_data': checkpoint_data_fingerprint(transformed, self.y[self.train]),
                        'scaler': snapshot(scaler)}
 
     @property
@@ -258,7 +264,7 @@ class FoldContext:
             self.assert_owner()
             pair_y = np.where(y[rows] == pair[0], 1, -1)
             key = {'labels': snapshot(pair), 'rows': array_identity(rows),
-                   'data': data_fingerprint(X[rows], pair_y),
+                   'data': checkpoint_data_fingerprint(X[rows], pair_y),
                    'estimator': checkpoint()._stable(estimator)}
 
             def compute():
@@ -282,7 +288,7 @@ class FoldContext:
 def fit_pipeline(model, X, y, context):
     validate_supported(model)
     if (np.asarray(X).ndim != 2 or np.asarray(X).dtype.kind not in 'biuf'
-            or not np.isfinite(X).all() or np.asarray(y).dtype.kind not in 'biuf'
+            or not np.isfinite(np.asarray(X)).all() or np.asarray(y).dtype.kind not in 'biuf'
             or not np.isfinite(y).all()):
         raise ValueError('Pair recovery requires dense finite numeric data and labels')
     context.assert_owner()
@@ -396,7 +402,7 @@ def _cleanup_store(context, record):
             or parent.get('config') != context.config or parent.get('runtime') != context.runtime
             or cp._digest({'identity': context.identity, 'estimator': parent.get('candidate'),
                            'fold': context.fold}) != context.task
-            or parent.get('raw_training_data') != data_fingerprint(context.X[context.train], context.y[context.train])
+            or parent.get('raw_training_data') != checkpoint_data_fingerprint(feature_view(context.X, context.train), context.y[context.train])
             or parent.get('training_rows') != array_identity(context.train)
             or parent.get('validation_rows') != array_identity(context.validation)):
         raise StoreMismatch('Pair-store parent does not match authoritative fold')

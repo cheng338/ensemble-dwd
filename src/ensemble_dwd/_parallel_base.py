@@ -10,49 +10,30 @@ from concurrent.futures import ThreadPoolExecutor, CancelledError, wait
 from contextlib import contextmanager, nullcontext
 from threading import Barrier, BrokenBarrierError, Lock, local, current_thread, main_thread
 import numpy as np
-from joblib import effective_n_jobs, parallel_config
-from joblib.parallel import (BACKENDS, LokyBackend, MultiprocessingBackend, SequentialBackend,
-                             ThreadingBackend, get_active_backend)
+from joblib import parallel_config
+from joblib.parallel import SequentialBackend, ThreadingBackend
 from sklearn import config_context, get_config
 from threadpoolctl import threadpool_info, threadpool_limits
 from dwd.reporting import serial_reporting
+from dwd.runtime import named_kernel_worker_count_v1
 
 from ._failure_context import attach_failure_context, uses_implementation
 from ._validation import _plain_kernel_options, _same_classes
 from .profiling import _active_profile, _stage, fit_profile, _record_parallel_profiles
 
 _LOCAL = local()
-_JOB_COUNTS = {cls: cls.effective_n_jobs for cls in
-               (SequentialBackend, ThreadingBackend, LokyBackend, MultiprocessingBackend)}
+
 
 def kernel_jobs(kernel_kws, *, private_base=False):
     """Resolve the job count used by sklearn's named pairwise kernel dispatcher."""
     if not _plain_kernel_options(kernel_kws):
         return None
-    backend, inherited = get_active_backend()
-    kind = type(backend)
-    if (kind not in _JOB_COUNTS or kind.effective_n_jobs is not _JOB_COUNTS[kind]
-            or 'effective_n_jobs' in vars(backend)):
-        return None
     requested = kernel_kws.get('n_jobs')
-    if requested is None:
-        # A private base worker defaults to one kernel job. An ambient outer
-        # width must not start that many jobs in every base.
-        requested = 1 if private_base else inherited
-    if requested is not None:
-        if (isinstance(requested, np.integer) and type(requested) is requested.dtype.type
-                and requested.dtype.kind in 'iu'):
-            requested = int(requested)
-        if type(requested) is not int or requested == 0:
-            return None
-    try:
-        jobs = int(effective_n_jobs(requested))
-    except (ValueError, TypeError, ArithmeticError):
-        # Let the actual kernel validate unsupported settings on its own path.
-        return None
-    if jobs > 1 and BACKENDS.get('threading') is not ThreadingBackend:
-        return None
-    return jobs
+    # The private worker owns its default. Only the submitting thread
+    # inherits an omitted request from the enclosing joblib context.
+    if requested is None and private_base:
+        requested = 1
+    return named_kernel_worker_count_v1(requested)
 
 
 def eligibility(model, kernel_kws, implementation):

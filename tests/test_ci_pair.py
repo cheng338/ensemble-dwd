@@ -8,8 +8,8 @@ from ci_pair import REQUIRED_CASES, require_pass, verify_pair_metadata
 
 
 README = b'# Ensemble DWD\n\nExample README.\n'
-HEADERS = (b'Metadata-Version: 2.4\nName: ensemble-dwd\nVersion: 0.4.2.dev3\n'
-           b'Description-Content-Type: text/markdown\nRequires-Dist: dwd>=2.0.3.dev3,<2.1')
+HEADERS = (b'Metadata-Version: 2.4\nName: ensemble-dwd\nVersion: 0.4.2.dev13\n'
+           b'Description-Content-Type: text/markdown\nRequires-Dist: dwd>=2.0.3.dev13')
 ENSEMBLE = HEADERS + b'\n\n' + README
 
 
@@ -20,7 +20,7 @@ def wheel(directory, name, payload):
     return directory
 
 
-def verify(tmp_path, pkg_info, rebuilt, dwd_version='2.0.3.dev3'):
+def verify(tmp_path, pkg_info, rebuilt, dwd_version='2.0.3.dev13'):
     source = tmp_path / 'verified-sdist'
     source.mkdir()
     (source / 'README.md').write_bytes(README)
@@ -30,16 +30,19 @@ def verify(tmp_path, pkg_info, rebuilt, dwd_version='2.0.3.dev3'):
     return verify_pair_metadata(source, ensemble, dwd)
 
 
-@pytest.mark.parametrize('version', ['2.0.3.dev3', '2.0.3', '2.0.4'])
+@pytest.mark.parametrize('version', ['2.0.3.dev13', '2.0.3.dev14', '2.0.3rc1', '2.0.3',
+                                     '2.0.4', '2.1.0.dev0', '2.1.0', '3.0.0'])
 def test_metadata_accepts_paired_version_and_flit_line_endings(tmp_path, version):
     assert verify(tmp_path, ENSEMBLE.replace(b'\n', b'\r\n'), ENSEMBLE + b'\n', version) == {
-        'ensemble_version': '0.4.2.dev3', 'dwd_requirement': 'dwd>=2.0.3.dev3,<2.1',
+        'ensemble_version': '0.4.2.dev13', 'dwd_requirement': 'dwd>=2.0.3.dev13',
         'paired_dwd_version': version}
 
 
-@pytest.mark.parametrize('version', ['2.0.2', '2.0.3.dev1', '2.0.3.dev2', '2.1.0.dev0', '2.1.0'])
-def test_metadata_rejects_paired_wheel_outside_interval(tmp_path, version):
-    with pytest.raises(RuntimeError, match='outside'):
+@pytest.mark.parametrize('version', ['2.0.2rc1', '2.0.2', '2.0.3.dev1', '2.0.3.dev2', '2.0.3.dev3',
+                                     '2.0.3.dev4', '2.0.3.dev5', '2.0.3.dev6', '2.0.3.dev7', '2.0.3.dev8',
+                                     '2.0.3.dev9', '2.0.3.dev10', '2.0.3.dev11', '2.0.3.dev12'])
+def test_metadata_rejects_paired_wheel_below_minimum(tmp_path, version):
+    with pytest.raises(RuntimeError, match='does not satisfy'):
         verify(tmp_path, ENSEMBLE, ENSEMBLE, version)
 
 
@@ -47,14 +50,14 @@ def test_metadata_rejects_paired_wheel_outside_interval(tmp_path, version):
 @pytest.mark.parametrize('invalid', [
     HEADERS + b'\n' + README,  # Parser can recover a body despite the missing blank line.
     ENSEMBLE.replace(b'Example README.', b'Changed README.'),
-    ENSEMBLE.replace(b'>=2.0.3.dev3,<2.1', b'>=2.0.3.dev3'),
-    ENSEMBLE.replace(b'>=2.0.3.dev3,<2.1', b'>=2.0.2,<2.1'),
-    ENSEMBLE.replace(b'>=2.0.3.dev3,<2.1', b'==2.0.3.dev3'),
+    ENSEMBLE.replace(b'>=2.0.3.dev13', b'>=2.0.3.dev13,<2.1'),
+    ENSEMBLE.replace(b'>=2.0.3.dev13', b'>=2.0.3.dev12'),
+    ENSEMBLE.replace(b'>=2.0.3.dev13', b'==2.0.3.dev13'),
     ENSEMBLE.replace(b'dwd>=', b'dwd[socp]>='),
-    ENSEMBLE.replace(b'>=2.0.3.dev3,<2.1', b' @ https://example.invalid/dwd.whl'),
-    ENSEMBLE.replace(b'<2.1', b'<2.1; python_version < "3.13"'),
-    ENSEMBLE.replace(b'<2.1', b'<2.1\nRequires-Dist: DWD>=2.0.3.dev3,<2.1'),
-], ids=['separator', 'readme', 'no-ceiling', 'wrong-floor', 'pin', 'extra', 'url',
+    ENSEMBLE.replace(b'>=2.0.3.dev13', b' @ https://example.invalid/dwd.whl'),
+    ENSEMBLE.replace(b'>=2.0.3.dev13', b'>=2.0.3.dev13; python_version < "3.13"'),
+    ENSEMBLE.replace(b'>=2.0.3.dev13', b'>=2.0.3.dev13\nRequires-Dist: DWD>=2.0.3.dev13'),
+], ids=['separator', 'readme', 'upper-bound', 'wrong-floor', 'pin', 'extra', 'url',
         'conditional', 'duplicate'])
 def test_metadata_requires_strict_readme_boundary_and_declared_range(tmp_path, artifact, invalid):
     with pytest.raises(RuntimeError, match='boundary|unconditional'):

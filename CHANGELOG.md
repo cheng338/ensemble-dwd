@@ -3,6 +3,90 @@
 This package originated in Chang Cheng's ensemble DWD research scripts
 accompanying his dissertation.
 
+## 0.4.2.dev13 (development)
+
+- Fix adaptive CV rankings and boundary decisions for exact scores and
+  tolerances containing NumPy integers. Detect rounded fold means in standard
+  accuracy records and check the overall mean against the original counts.
+- Warn on new adaptive searches when an implicit checkpoint changes a pandas
+  feature dtype or cannot verify it. Pass `checkpointing=True` to select the
+  checkpoint's input representation or `False` for fresh fitting on the original
+  input. The following public release will require this choice on affected new runs.
+- Use the example helper `predict_adaptive_result(result, X_new)` to prepare
+  new observations as they were prepared for held-out scoring.
+- Require `dwd>=2.0.3.dev13` for the adaptive search examples.
+- Preserve supplied coefficient types during adaptive tuning and the selected refit.
+- Check categorical target masks before reusing a result. Fresh held-out scoring
+  preserves the original label comparisons for integer IDs and mixed temporal units.
+- Refuse checkpointed searches when constructing the dense feature matrix would
+  round an integer measurement or category ID, or change a pandas sparse fill
+  value, including during recovery.
+
+## 0.4.2.dev12 (development)
+
+- Require `dwd>=2.0.3.dev12`. Fresh process-parallel cross-validation in the
+  example search uses DWD's public `process_fold_calls` helper.
+- Fresh adaptive fits preserve pandas target indices and category order.
+  Diagnostic reporting and final-only recovery preserve a custom classifier's
+  fitted state for prediction.
+- Fresh tuning distinguishes fixed NumPy scalar choices that select different
+  arithmetic and preserves the representation of masked measurement data in
+  process workers.
+- Checkpoint replay verifies the named scoring rules used by nested model
+  selection, including choices supplied through a one-shot iterable.
+
+## 0.4.2.dev11 (development)
+
+- Require `dwd>=2.0.3.dev11` so the example search checks class labels
+  shared between a frozen candidate and its validation fold before recording scores.
+- In the resumable CV example, reject unverified components that can access a
+  supplied frozen predictor. Use ordinary cross-validation for custom code
+  that copies or recalibrates the predictor. Corrected runs need a fresh
+  checkpoint directory.
+
+## 0.4.2.dev10 (development)
+
+- Require `dwd>=2.0.3.dev10` and use its fitted class-label helper to
+  preserve boxed NumPy text across model and prediction transfers.
+
+## 0.4.2.dev9 (development)
+
+- Preserve the caller's class labels during process-parallel OvO fitting.
+- Require `dwd>=2.0.3.dev9` for the corrected process transport used by the
+  nonresumable example search workflow.
+
+## 0.4.2.dev8 (development)
+
+- Require `dwd>=2.0.3.dev8` for prediction worker admission. Inspecting the
+  joblib context for OvO voting leaves application-owned backend factories idle.
+- Preserve private changes to mapped training data when a process backend
+  changes its worker count during OvO fitting.
+
+## 0.4.2.dev7 (development)
+
+- Require `dwd>=2.0.3.dev7` for the effective named-kernel worker count
+  used in private base fitting and persistent cache identity.
+
+## 0.4.2.dev6 (development)
+
+- Require `dwd>=2.0.3.dev6` for the shared CPU availability check.
+  OvO prediction honors process affinity even without optional psutil on Windows.
+- A fresh checkpointed CV run uses sequential inner jobs when joblib cannot
+  read its CPU count. Replaying a fold retains its recorded worker policy.
+
+## 0.4.2.dev5 (development)
+
+- Require `dwd>=2.0.3.dev5` for OvO prediction with a sole fitted pair.
+  An eligible binary child can use the requested second prediction worker.
+
+## 0.4.2.dev4 (development)
+
+- Require `dwd>=2.0.3.dev4` for shared column-name handling. Pass
+  the selected linear action, RBF arithmetic and recovery policy to each learner.
+- Remove the upper version limits on DWD and the Flit build backend.
+- OvO process fits now honor the caller's Python warning filters, including
+  convergence warnings promoted to exceptions.
+
 ## 0.4.2.dev3 (development)
 
 - Add `EnsembleKernelDWD.prediction_jobs` and per-call overrides on `predict`

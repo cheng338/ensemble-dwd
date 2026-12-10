@@ -1,4 +1,4 @@
-"""Algorithm and estimator contracts using a deterministic DWD stand-in."""
+"""Algorithm and estimator contracts for binary Ensemble DWD."""
 
 import unittest
 from unittest.mock import patch
@@ -339,6 +339,20 @@ class ContractTests(unittest.TestCase):
         self.fit_spy(model)
         with self.assertRaises(ValueError):
             model.decision_function(np.ones((3, 3)))
+
+    def test_wrapper_keeps_its_feature_count_after_final_learner_refit(self):
+        model = self.model(M=1, theta=1., sv_selection_ratio=1.,
+                           stopping="fixed", max_iter=3).fit(self.X, self.y)
+        self.assertEqual(model.predict(self.X[:3]).shape, (3,))
+        wider = np.column_stack((self.X, np.arange(len(self.X))))
+        child = model.final_estimator_
+        child.fit(wider, self.y)
+        query = wider[:3]
+        for method in ("decision_function", "predict"):
+            with self.subTest(method=method):
+                self.assertEqual(getattr(child, method)(query).shape, (len(query),))
+                with self.assertRaisesRegex(ValueError, "feature"):
+                    getattr(model, method)(query)
 
 
 class SamplingCompatibilityTests(unittest.TestCase):

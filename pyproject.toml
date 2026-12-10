@@ -1,5 +1,5 @@
 [build-system]
-requires = ["flit_core>=3.9,!=4.0.0,!=4.0.1,<5"]
+requires = ["flit_core>=3.9,!=4.0.0,!=4.0.1"]
 build-backend = "flit_core.buildapi"
 
 [project]
@@ -15,7 +15,7 @@ dependencies = [
     "scikit-learn>=1.6.1",
     "joblib>=1.6.0",
     "threadpoolctl>=3.7.0",
-    "dwd>=2.0.3.dev3,<2.1",
+    "dwd>=2.0.3.dev13",
 ]
 classifiers = [
     "Private :: Do Not Upload",

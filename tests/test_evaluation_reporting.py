@@ -77,6 +77,32 @@ def string_sentinel_holdout(sentinel):
 
 
 class EvaluationReportingTests(unittest.TestCase):
+    def test_custom_byte_equality_counts_disjoint_classes_and_publishes_each_label(self):
+        class InstrumentCode(bytes):
+            def __eq__(self, other):
+                return self.upper() == other.upper() if isinstance(other, bytes) else NotImplemented
+
+            def __ne__(self, other):
+                return not self == other
+
+        truth = np.array([b'A', b'B', b'C'], dtype=object)
+        predicted = np.fromiter(map(InstrumentCode, [b'a', b'b', b'a']), dtype=object)
+        report = classification_report(truth, predicted)
+        self.assertEqual(report['accuracy'], 2 / 3)
+        self.assertEqual(report['balanced_accuracy'], 2 / 3)
+        self.assertEqual([(r['support'], r['predicted_count'], r['correct']) for r in report['per_class']],
+                         [(1, 2, 1), (1, 1, 1), (1, 0, 0)])
+        self.assertEqual([r['label']['value']['hex'] for r in report['per_class']], ['41', '42', '43'])
+
+    def test_unavailable_report_if_score_or_class_labels_cannot_be_reconciled(self):
+        with self.assertRaisesRegex(ValueError, 'disagrees with the held-out accuracy'):
+            classification_report([1, 2], [1, 2], expected_accuracy=.5)
+        # Two distinct opaque objects can have symmetric equality but share
+        # their only reportable representation (their fully qualified type).
+        truth = np.fromiter([object(), object()], dtype=object)
+        with self.assertRaisesRegex(ValueError, 'distinct published report labels'):
+            classification_report(truth, truth)
+
     def test_fitted_ensemble_scores_boxed_integer_holdout_from_one_prediction(self):
         X = np.array([[-3.], [3.], [-2.], [2.]])
         train = np.array([0, 1, 0, 1])
@@ -162,8 +188,11 @@ class EvaluationReportingTests(unittest.TestCase):
         X = np.array([[0], [1]])
         with self.assertRaisesRegex(ValueError, 'one-dimensional labels'):
             CheckpointedCV('.', EnsembleKernelSVM(), X, source, [([0], [1]), ([1], [0])])
-        with self.assertRaisesRegex(CheckpointError, 'one-dimensional labels'):
-            _own_data(X, [0, 1], X, source)
+        with self.assertRaisesRegex(CheckpointError, 'one-dimensional training labels'):
+            _own_data(X, source, X, [0, 1])
+        held = _own_data(X, [0, 1], X, source)[3]
+        self.assertEqual(data_fingerprint(X, held), data_fingerprint(X, source))
+        self.assertEqual(label_accuracy_score(held, source[::-1]), 0.)
 
     def test_fingerprints_distinguish_supplementary_character_from_literal_surrogates(self):
         char = np.array(['alpha', '\U0001f680\0'], dtype=object)
@@ -414,6 +443,10 @@ class EvaluationReportingTests(unittest.TestCase):
                 with self.subTest(sentinel_type=type(sentinel)):
                     held = string_sentinel_holdout(sentinel)
                     self.assertIs(type(held[0]), type(sentinel))
+                    secondary = classification_report(held, train, expected_accuracy=expected)
+                    self.assertEqual(sum(row['support'] for row in secondary['per_class']), len(train))
+                    self.assertEqual(sum(row['predicted_count'] for row in secondary['per_class']), len(train))
+                    self.assertEqual(sum(row['correct'] for row in secondary['per_class']), expected * len(train))
                     folder = new_run_directory(Path(temp) / type(sentinel).__name__)
                     result = run_search_workflow(model, grid, X, train, X, held, folds, folder, verbose=0)
                     self.assertEqual(result['model'].predict(X).tolist(), train.tolist())
@@ -509,6 +542,7 @@ class EvaluationReportingTests(unittest.TestCase):
     def test_workflows_preserve_mixed_sparse_held_out_score_domain(self):
         import adaptive_search
         import pandas as pd
+        from search_support import own_held_out_data
         from tune_mnist import run_search_workflow
 
         X, model, folds, grid = search_inputs()
@@ -532,12 +566,17 @@ class EvaluationReportingTests(unittest.TestCase):
 
                     # Capture the owned holdout before the checkpoint rejects object-dtype training labels.
                     folder = new_run_directory(Path(temp) / f'adaptive-{point}')
+                    captured = []
+                    def capture_holdout(*args, **kwargs):
+                        features, target = own_held_out_data(*args, **kwargs)
+                        captured.append(target)
+                        return features, target
                     with patch.object(adaptive_search, 'preflight_final_native_threads'), \
-                            patch.object(adaptive_search, 'data_fingerprint', wraps=data_fingerprint) as fingerprint:
+                            patch.object(adaptive_search, 'own_held_out_data', capture_holdout):
                         with self.assertRaisesRegex(ValueError, 'one-dimensional labels'):
                             adaptive_search.run_adaptive_search(
                                 model, grid, X, ['a', 'b\0'] * 4, X, held, folds, folder)
-                    owned = fingerprint.call_args_list[1].args[1]
+                    owned, = captured
                     self.assertFalse(owned.flags.writeable)
                     self.assertEqual(data_fingerprint(X, owned), data_fingerprint(X, held))
                     self.assertNotEqual(data_fingerprint(X, owned), data_fingerprint(X, np.asarray(owned)))
@@ -591,8 +630,11 @@ class EvaluationReportingTests(unittest.TestCase):
                 self.assertEqual(model.training_data_, data_fingerprint(X, list(actual)))
                 with self.assertRaisesRegex(ValueError, 'one-dimensional labels'):
                     CheckpointedCV('.', KernMD(), X, actual, folds)
-                with self.assertRaisesRegex(CheckpointError, 'one-dimensional labels'):
-                    _own_data(X, changed, X, actual)
+                with self.assertRaisesRegex(CheckpointError, 'one-dimensional training labels'):
+                    _own_data(X, actual, X, changed)
+                held = _own_data(X, changed, X, actual)[3]
+                self.assertEqual(data_fingerprint(X, held), data_fingerprint(X, actual))
+                self.assertEqual(label_accuracy_score(held, changed), .5)
                 self.assertEqual(CheckpointedCV('.', KernMD(), X, changed, folds).y.tolist(),
                                  list(changed))
 

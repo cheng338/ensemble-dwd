@@ -4,6 +4,7 @@ from copy import deepcopy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,9 +12,15 @@ from unittest.mock import patch
 import warnings
 
 import numpy as np
+import pandas as pd
+import pytest
+from joblib._memmapping_reducer import ArrayMemmapForwardReducer, _get_backing_memmap
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.frozen import FrozenEstimator
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier
 
 from ensemble_dwd import IneligibleSelectionError
 
@@ -22,6 +29,101 @@ PATH = Path(__file__).resolve().parents[1] / 'examples' / 'tune_mnist.py'
 SPEC = importlib.util.spec_from_file_location('legacy_example_repairs', PATH)
 example = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(example)
+
+
+class _IdentityClass(str):
+    __hash__ = object.__hash__
+
+    def __eq__(self, other):
+        return self is other
+
+    def __ne__(self, other):
+        return self is not other
+
+    def __reduce__(self):
+        return type(self), (str(self),)
+
+
+@pytest.mark.parametrize('relation, first_score, refused', [
+    ('shared', 1., True), ('partial', .5, True), ('disjoint', 0., False), ('replaced', 1., False),
+    ('ordinary', 1., False), ('replaced-reducer', 1., False), ('active-reducer', 1., True),
+    ('forward-scorer', 1., True), ('changed-fit', 0., True), ('changed-clone', 0., True),
+    ('changed-predict', 0., True), ('changed-score', 0., True), ('changed-descriptor', 0., True),
+])
+def test_legacy_cv_scores_the_selected_frozen_delegate(tmp_path, monkeypatch, relation, first_score, refused):
+    from dwd.kern_md import KernMD
+    from sklearn.model_selection import KFold
+
+    X = np.tile([[-3., 1.], [3., -1.]], (12, 1))
+    low, high = (_IdentityClass(s) for s in ('low', 'high')) if relation != 'ordinary' else ('low', 'high')
+    y = np.fromiter((low, high) * 12, dtype=object)
+    disjoint = relation == 'disjoint' or relation.startswith('changed-')
+    first = _IdentityClass('low') if disjoint else low
+    second = _IdentityClass('high') if disjoint or relation == 'partial' else high
+    fitted_y = np.fromiter((first, second) * 12, dtype=object)
+    class ChangedFrozen(FrozenEstimator):
+        def __reduce_ex__(self, protocol):
+            return KernMD, ()
+
+    if relation == 'forward-scorer':
+        scorer = example.eligible_accuracy
+        monkeypatch.setattr(example, 'eligible_accuracy', lambda estimator, features, target:
+                            scorer(estimator, features, target))
+    elif relation == 'changed-descriptor':
+        slot = property(lambda obj: obj._selected, lambda obj, value: setattr(obj, '_selected', value))
+        monkeypatch.setattr(example.CandidateEvaluator, 'estimator_', slot, raising=False)
+    elif relation.startswith('changed-'):
+        method = relation.removeprefix('changed-')
+        name = '__sklearn_clone__' if method == 'clone' else method
+        original = getattr(example.CandidateEvaluator, name)
+        monkeypatch.setattr(example.CandidateEvaluator, name, lambda self, *args: original(self, *args))
+    wrapper = ChangedFrozen if relation.endswith('-reducer') else FrozenEstimator
+    frozen = wrapper(KernMD().fit(X, fitted_y))
+    template = Pipeline([('leaf', frozen)])
+    grid = {'leaf': [KernMD() if relation.startswith('replaced') else frozen, KernMD()]}
+    folds = list(KFold(2).split(X))
+
+    def run(jobs):
+        out = example.new_run_directory(tmp_path / str(jobs))
+        return example.run_search_workflow(template, grid, X, y, X, y, folds, out, jobs=jobs,
+                                           error_policy='raise', verbose=0, selection_review=lambda p: ['CV only'])
+
+    expected = [first_score, 1.]
+    serial = run(1)
+    for fold in range(2):
+        np.testing.assert_array_equal(serial['coarse_search'].cv_results_[f'split{fold}_test_score'], expected)
+    assert serial['selection']['candidate_index'] == (expected[0] < 1.)
+    if refused:
+        with pytest.raises(ValueError, match='class representative.*jobs=1'):
+            run(2)
+        assert not (tmp_path / '2' / 'coarse-cv.json').exists()
+        assert not (tmp_path / '2' / 'selection.json').exists()
+    else:
+        parallel = run(2)
+        for fold in range(2):
+            np.testing.assert_array_equal(parallel['coarse_search'].cv_results_[f'split{fold}_test_score'], expected)
+        assert parallel['selection']['candidate_index'] == serial['selection']['candidate_index']
+
+
+def test_checkpoint_adapter_keeps_its_context_and_sklearn_clone():
+    from sklearn.base import MetaEstimatorMixin, clone
+    from pair_recovery import FoldEvaluator
+
+    adapter = example.CandidateEvaluator(DecisionTreeClassifier())
+    checkpoint = FoldEvaluator(adapter.estimator, context=None)
+    cloned = clone(checkpoint)
+    assert isinstance(cloned, MetaEstimatorMixin) and type(cloned) is FoldEvaluator
+    assert type(cloned.estimator) is DecisionTreeClassifier and cloned.estimator is not adapter.estimator
+    assert cloned.context is None
+
+
+def test_legacy_workflow_requires_the_public_dwd_delegate(monkeypatch):
+    from dwd import labels
+
+    monkeypatch.delattr(labels, 'single_estimator_fold_delegate')
+    spec = importlib.util.spec_from_file_location('provider_check', PATH.with_name('search_support.py'))
+    with pytest.raises(ImportError, match='single_estimator_fold_delegate'):
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
 
 
 class ParameterSensitiveClassifier(ClassifierMixin, BaseEstimator):
@@ -201,6 +303,181 @@ class LegacyExampleRepairTests(unittest.TestCase):
                 self.assertFalse(self.read('review')['final_refit_performed'])
                 self.assertEqual(list((self.run_dir / 'failures').glob('failure-*.json')), [])
                 self.assertFalse((self.run_dir / 'completed.json').exists())
+
+
+class _Measurements(pd.DataFrame):
+    _metadata = ['units']
+
+    @property
+    def _constructor(self):
+        return _Measurements
+
+
+def _fold_frame_metadata(frame):
+    if isinstance(frame, pd.DataFrame):
+        return {'type': type(frame).__name__, 'index': frame.index.tolist(), 'columns': frame.columns.tolist(),
+                'dtypes': [str(dtype) for dtype in frame.dtypes], 'attrs': frame.attrs,
+                'units': getattr(frame, 'units', None)}
+    return None
+
+
+class _InputRecordingTree(DecisionTreeClassifier):
+    def __init__(self, observations):
+        self.observations = observations
+        super().__init__(random_state=17)
+
+    def fit(self, X, y):
+        if isinstance(X, pd.DataFrame):
+            assert X.attrs['experiment'] == 'classification'
+            assert (X.iloc[:, 1] == 12.).all()
+            if isinstance(X, _Measurements):
+                assert X.units == 'pixels'
+        self.train_X_, self.train_y_ = X, y
+        return super().fit(X, y)
+
+    def predict(self, X):
+        record = {'pid': os.getpid(), 'train': np.asarray(self.train_X_).tolist(),
+                  'labels': np.asarray(self.train_y_).tolist(), 'validation': np.asarray(X).tolist(),
+                  'frames': [_fold_frame_metadata(self.train_X_), _fold_frame_metadata(X)]}
+        with tempfile.NamedTemporaryFile(mode='w', dir=self.observations, prefix='rows-',
+                                         suffix='.json', delete=False, encoding='utf-8') as stream:
+            json.dump(record, stream)
+        return super().predict(X)
+
+
+@pytest.mark.parametrize('carrier', ['transpose', 'reverse', 'named', 'object-feature',
+                                     'object-frame', 'subclass', 'object-index', 'numeric-target'])
+def test_legacy_process_cv_preserves_mapped_data_and_folds(tmp_path, monkeypatch, carrier):
+    import dwd.model_selection as dwd_search
+
+    rows = np.arange(12)
+    data = np.column_stack((rows % 2, np.zeros(12), rows))
+    labels = np.array(['left', 'right'] * 6, dtype=object)
+    if carrier == 'numeric-target':
+        labels = rows % 2
+        np.save(tmp_path / 'labels.npy', np.zeros_like(labels))
+        mapped_y = np.load(tmp_path / 'labels.npy', mmap_mode='c')
+    else:
+        mapped_y = np.memmap(tmp_path / 'labels', dtype=object, mode='w+', shape=(12,))
+    mapped_y[:] = labels[::-1]
+    y = np.asarray(mapped_y)[::-1]
+    if carrier in ('object-feature', 'object-frame'):
+        mapped_X = np.memmap(tmp_path / 'features', dtype=object, mode='w+', shape=data.shape)
+        mapped_X[:] = data
+        X = np.asarray(mapped_X)
+    else:
+        stored = data
+        if carrier == 'transpose':
+            stored = data.T
+        if carrier == 'reverse':
+            stored = data[::-1]
+        np.save(tmp_path / 'features.npy', np.ascontiguousarray(stored))
+        mode = 'c' if carrier in ('named', 'subclass', 'object-index') else 'r'
+        mapped_X = np.load(tmp_path / 'features.npy', mmap_mode=mode)
+        X = mapped_X
+        if carrier == 'transpose':
+            X = mapped_X.T
+        if carrier == 'reverse':
+            X = mapped_X[::-1]
+    if carrier in ('named', 'object-frame', 'subclass', 'object-index'):
+        mapped_X[:, 1] = 12.
+        frame_type = _Measurements if carrier == 'subclass' else pd.DataFrame
+        index = pd.Index(y, dtype=object, copy=False) if carrier == 'object-index' else None
+        X = frame_type(mapped_X, columns=['signal', 'constant', 'row'], index=index, copy=False)
+        assert _get_backing_memmap(X.to_numpy(copy=False)) is not None
+        if index is not None:
+            assert _get_backing_memmap(index.to_numpy(copy=False)) is not None
+        X.attrs['experiment'] = 'classification'
+        if isinstance(X, _Measurements):
+            X.units = 'pixels'
+    np.save(tmp_path / 'folds.npy', np.zeros((2, 6), dtype=np.int64))
+    mapped_folds = np.load(tmp_path / 'folds.npy', mmap_mode='c')
+    mapped_folds[:] = rows.reshape(2, 6)
+    folds = [(mapped_folds[0, ::-1], mapped_folds[1]), (mapped_folds[1], mapped_folds[0, ::-1])]
+    expected_folds = [(np.asarray(X)[tr].tolist(), labels[tr].tolist(), np.asarray(X)[va].tolist(),
+                       [_fold_frame_metadata(X.iloc[idx]) if isinstance(X, pd.DataFrame) else None for idx in (tr, va)])
+                      for tr, va in folds]
+    submit = dwd_search.fit_shared_fold_search
+
+    def checked_search(search, cv_X, cv_y):
+        np.testing.assert_array_equal(cv_X, X)
+        np.testing.assert_array_equal(cv_y, labels)
+        for arg in (cv_X, cv_y):
+            if isinstance(arg, np.ndarray) and arg.dtype.hasobject:
+                assert arg.flags.owndata and _get_backing_memmap(arg) is None
+        if isinstance(cv_X, pd.DataFrame):
+            for buffer in (cv_X.to_numpy(copy=False), cv_X.index.to_numpy(copy=False)):
+                if buffer.dtype.hasobject:
+                    assert _get_backing_memmap(buffer) is None
+        return submit(search, cv_X, cv_y)
+
+    reduce_array = ArrayMemmapForwardReducer.__call__
+
+    def checked_reduction(reducer, array):
+        # If joblib handles the array, prevent reopening parent pointers in a child.
+        if array.dtype.hasobject:
+            assert _get_backing_memmap(array) is None
+        return reduce_array(reducer, array)
+
+    monkeypatch.setattr(ArrayMemmapForwardReducer, '__call__', checked_reduction)
+    try:
+        directory = example.new_run_directory(tmp_path / 'run')
+        with patch.object(dwd_search, 'fit_shared_fold_search', side_effect=checked_search) as boundary:
+            result = example.run_search_workflow(_InputRecordingTree(str(tmp_path)), {}, X, y,
+                                                 X, y, folds, directory, jobs=2, verbose=0)
+        boundary.assert_called_once()
+        records = [json.loads(path.read_text(encoding='utf-8')) for path in tmp_path.glob('rows-*.json')]
+        observed = [(r['train'], r['labels'], r['validation'], r['frames']) for r in records if r['pid'] != os.getpid()]
+        assert sorted(observed) == sorted(expected_folds)
+        assert result['selection']['mean_cv_accuracy'] == result['completed']['held_out_accuracy'] == 1.
+        np.testing.assert_array_equal(result['model'].classes_, np.unique(labels))
+        assert result['model'].train_X_ is X and result['model'].train_y_ is y
+        if isinstance(X, pd.DataFrame):
+            assert result['model'].feature_names_in_.tolist() == ['signal', 'constant', 'row']
+        receipt = json.loads((directory / 'run.json').read_text(encoding='utf-8'))
+        assert receipt['folds'] == [{'train': tr.tolist(), 'validation': va.tolist()} for tr, va in folds]
+    finally:
+        mapped_X._mmap.close()
+        mapped_y._mmap.close()
+        mapped_folds._mmap.close()
+
+
+@pytest.mark.parametrize('jobs', [1, 2])
+def test_legacy_cv_preserves_column_axis_name_for_feature_selection(tmp_path, jobs):
+    def select_column(frame):
+        return [1 if str.__str__(frame.columns.name) == 'features\0' else 0]
+
+    labels = np.arange(12) % 2
+    columns = pd.Index(['noise', 'signal'], dtype=object, name=np.str_('features\0'))
+    X = pd.DataFrame({'noise': np.zeros(12), 'signal': labels}, columns=columns)
+    selector = ColumnTransformer([('selected', 'passthrough', select_column)])
+    model = Pipeline([('select', selector), ('classify', DecisionTreeClassifier(random_state=17))])
+    halves = np.arange(12).reshape(2, 6)
+    directory = example.new_run_directory(tmp_path / 'run')
+    result = example.run_search_workflow(model, {}, X, labels, X, labels, [halves, halves[::-1]],
+                                         directory, jobs=jobs, verbose=0, error_policy='raise')
+    assert result['completed']['held_out_accuracy'] == result['selection']['mean_cv_accuracy'] == 1.
+
+
+def test_legacy_process_cv_preserves_boxed_numpy_text(tmp_path):
+    class ExactTextClassifier(ClassifierMixin, BaseEstimator):
+        def fit(self, X, y):
+            assert all(type(label) is np.str_ for label in y)
+            assert {str.__str__(label) for label in y} == {'a', 'a\0'}
+            self.classes_ = np.array([np.str_('a'), np.str_('a\0')], dtype=object)
+            return self
+
+        def predict(self, X):
+            return self.classes_[X[:, 0]]
+
+    X = (np.arange(8) % 2)[:, None]
+    y = np.array([np.str_('a'), np.str_('a\0')] * 4, dtype=object)
+    halves = np.arange(8).reshape(2, 4)
+    for jobs in (1, 2):
+        directory = example.new_run_directory(tmp_path / f'jobs-{jobs}')
+        result = example.run_search_workflow(ExactTextClassifier(), {}, X, y, X, y,
+                                             [halves, halves[::-1]], directory, jobs=jobs, verbose=0)
+        assert result['selection']['mean_cv_accuracy'] == result['completed']['held_out_accuracy'] == 1.
 
 
 class BinaryComplexInputTests(unittest.TestCase):

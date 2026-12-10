@@ -175,6 +175,30 @@ class PixelPairRecoveryTests(unittest.TestCase):
                 provenance={'test': 'unit-pixel-pair-recovery'}) as session:
             return session.search({})
 
+    def test_named_partial_pairs_bind_scaler_and_column_order(self):
+        import pandas as pd
+
+        labels = ['pixel', 'pixel\0', 'c', 'd', 'e', 'f']
+        self.X = pd.DataFrame(self.raw, columns=pd.Index(list(map(np.str_, labels)), dtype=object))
+        direct = []
+        with self.observe_models(direct):
+            self.execute('ordinary', 'lean', '0-255', enabled=False)
+        with self.interrupt_after_two_pairs(), self.assertRaises(KeyboardInterrupt):
+            self.execute('named', 'lean', '0-255')
+
+        self.X.columns = labels[::-1]
+        with self.assertRaises(checkpoint.CheckpointError):
+            self.execute('named', 'lean', '0-255', resume=True)
+        self.X.columns = pd.Index(labels, dtype=object)
+        resumed = []
+        with self.observe_models(resumed):
+            result = self.execute('named', 'lean', '0-255', resume=True)
+        self.assertEqual(result.work_summary_['pair_recovery']['current']['recovered_pairs'], 2)
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0]['scaler'], direct[1]['scaler'])
+        self.assertIn('feature_names_in_', resumed[0]['scaler']['state'])
+        np.testing.assert_array_equal(resumed[0]['predictions'], direct[1]['predictions'])
+
     def test_both_ranges_preserve_partial_pair_recovery_and_predictions(self):
         for mode in ('full', 'lean'):
             for input_range in ('0-255', '0-1'):

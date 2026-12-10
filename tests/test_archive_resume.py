@@ -27,7 +27,7 @@ for _directory in (_REPOSITORY / 'examples', _REPOSITORY / 'tests'):
 import adaptive_search
 import cv_checkpoint as checkpoint
 from runtime_test_support import synthetic_runtime
-from search_support import _io_path, data_fingerprint
+from search_support import _io_path, checkpoint_data_fingerprint
 import tune_mnist
 import tune_mnist_multiclass
 import tune_mnist_svm
@@ -120,7 +120,7 @@ def _session(invocation, *, resume=False, settings=None, estimator=None):
     _, _, X, y, X_test, y_test, folds, run_dir = invocation.args
     provenance = {
         'settings': deepcopy(invocation.kwargs['settings'] if settings is None else settings),
-        'held_out': data_fingerprint(X_test, y_test),
+        'held_out': checkpoint_data_fingerprint(X_test, y_test),
     }
     return checkpoint.CheckpointedCV(
         run_dir, _Surface() if estimator is None else estimator, X, y, folds,

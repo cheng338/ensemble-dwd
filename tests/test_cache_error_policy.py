@@ -33,7 +33,11 @@ def restore_numpy_policy():
     np.seterr(**DEFAULT)
     np.seterrcall(None)
     try:
-        yield
+        with warnings.catch_warnings():
+            # Cache-eligible by default. Individual tests install the warning
+            # promotion rules they exercise, independently of pytest's filters.
+            warnings.resetwarnings()
+            yield
     finally:
         np.seterr(**policy)
         np.seterrcall(handler)

@@ -10,6 +10,7 @@ import pytest
 from sklearn.base import BaseEstimator, ClassifierMixin
 
 from dwd.kern_md import KernMD
+from dwd.labels import preserve_class_labels
 from ensemble_dwd import _validation, estimator, multiclass, svm
 
 
@@ -28,6 +29,7 @@ def provider(monkeypatch):
     module.prepare_classification_target = Mock()
     module.validate_dense_classification_data = Mock()
     module.comparison_labels = Mock()
+    module.preserve_class_labels = preserve_class_labels
     monkeypatch.setitem(sys.modules, module.__name__, module)
     return module
 
@@ -36,11 +38,15 @@ def provider(monkeypatch):
     (estimator, "EnsembleKernelDWD", ()), (svm, "EnsembleKernelSVM", ()),
     (multiclass, "OvOClassifier", (KernMD(),)),
 ])
-def test_classifier_fit_uses_public_provider(monkeypatch, provider, implementation, name, args):
+@pytest.mark.parametrize("named", [False, True], ids=["array-like", "named-frame"])
+def test_classifier_fit_uses_public_provider(monkeypatch, provider, implementation, name, args, named):
     monkeypatch.setitem(sys.modules, _validation.__name__, fresh(_validation))
     model = getattr(fresh(implementation), name)(*args)
     assert isinstance(model, provider.ExactLabelClassifierMixin)
     X, source = [[0], [1]], object()
+    if named:
+        pd = pytest.importorskip("pandas")
+        X = pd.DataFrame(X, columns=pd.Index([np.str_("signal")], dtype=object))
     prepared, checked = np.array([3, 4]), np.array([5, 6])
     provider.prepare_classification_target.return_value = prepared
     provider.validate_dense_classification_data.return_value = np.asarray(X, dtype=float), checked

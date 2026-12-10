@@ -153,6 +153,14 @@ workers before the classifier receives them.
 Preprocessing is fitted within each CV training fold. Each class pair trains
 exactly `M` base learners, including when `M=1`. Selected sets must be large
 enough and contain both classes; an ineligible pair fails the complete candidate.
+When fitted classes include boxed NumPy text with a trailing NUL, the class
+and prediction arrays preserve the full labels during pickle, joblib and
+process transfers. A fitted model may also use labels that compare by identity
+or carry mutable application data. Saving an ensemble and its prediction array
+together preserves references to those labels shared by its fitted learners,
+its class pairs and its predictions. Explicit conversion to a base ndarray
+gives the result NumPy's usual serialization behavior.
+
 The wrapper preserves original labels, clears fitted state after a failed fit,
 and accumulates votes in batches. The supplied tuning example preserves separate
 training and test arrays, limits dispatched work, and saves completed CV selection
@@ -419,6 +427,51 @@ it does not mislabel a new computation as continuation of the old one.
 
 Pair fitting is sequential by default. Set `OvOClassifier.n_jobs` for a
 standalone parallel fit, or leave it at 1 while parallelizing CV candidates.
+With a fresh built-in joblib threading backend and standard settings,
+`n_jobs=-1` uses the CPUs available under process affinity and joblib limits.
+`n_jobs=-2` leaves one of those CPUs free, with a minimum of one worker.
+These limits also apply when `n_jobs=None` inherits a negative request.
+If the affinity check denies access, a relative request uses the caller.
+The pair pool requests at most `max(2, number of pairs)` threads. For example,
+three classes use at most three pair workers. With two classes, two threads
+are enough to run the sole pair on a worker and preserve joblib's nested
+backend for the child estimator. A request that resolves to one worker still
+runs on the caller. Each capped fit uses its own pool at the inherited nesting
+level, so repeated fits can use the same enclosing configuration.
+
+Custom backends, previously configured backend instances, and process pools
+use the width selected by joblib. A built-in threading backend with
+application-defined dispatch hooks also retains its selected instance and request.
+OvO prepares private or reversed memory mappings for the backend that joblib
+actually enters. A process backend can change its worker count at dispatch, so
+its inputs must preserve the caller's values at either width.
+For object targets containing NumPy text scalars, the caller encodes the binary
+labels for each pair before process dispatch. This preserves distinctions such
+as `"a"` and `"a\0"` across serialization. For other object targets backed by a
+valid memory map, the caller copies the labels so workers receive their values.
+Threaded fits share the original labels.
+Loky derives implicit native thread limits
+from that width. Even with an explicit inner thread limit, resizing its reusable
+pool can wait for other jobs and discard workers needed by later calls. For
+repeated loky fits, choose a fixed width appropriate for the sequence.
+Multiprocessing pools can run a caller-supplied initializer for each process.
+For a standalone fit whose pairs can run in a multiprocessing pool, choose
+the process count for the available pairs. For example, inside
+`parallel_config(backend="multiprocessing")`, set `OvOClassifier(base, n_jobs=2)`
+to allow the sole pair of a two-class problem to run on a worker, or use `n_jobs=3`
+for the three pairs in a three-class fit. Use `n_jobs=1` to fit on the caller.
+Each process that starts can run application startup code, even for a fit
+with only one pair.
+
+When a previous job in the same threading context has finished, its backend
+can still belong to another managed joblib call. OvO leaves that backend's
+configuration to joblib. If you control the sequence, know the class count and
+have no active enclosing `Parallel` call, set the width on the next fit.
+For example, `OvOClassifier(base, n_jobs=2)`
+allows the sole pair of a two-class problem to run on a worker, and
+`OvOClassifier(base, n_jobs=3)` permits one worker for each of three pairs
+in a three-class problem. Use `n_jobs=1` for a caller-thread fit.
+
 Budget CV workers, pair workers, ensemble base learners (`base_jobs`), and
 native numerical threads together. Pair and base workers inherit the caller's
 scikit-learn configuration and NumPy floating-point error modes. An installed
@@ -447,19 +500,55 @@ with threadpool_limits(limits=1):
 
 Each worker evaluates a group of fitted pairs on the same rows. The caller
 adds their integer votes and returns one label per observation in input order.
-During voting, DWD scores each binary model on the thread evaluating its
-pair. This also applies inside pipelines and custom wrappers that call DWD.
-The pool starts and joins within each public call. Small calls can take longer.
-The scheduler checks the native libraries on the caller and on the candidate
-workers before evaluating pairs. If a library still uses multiple threads,
+When looking up the current joblib context would activate a registered
+application factory, the wrapper leaves the factory idle and scores on the caller.
+With multiple pairs, DWD scores each binary model on the thread evaluating
+its pair. This also applies inside pipelines and custom wrappers that call DWD.
+With two classes, one fitted pair does all the work. When the wrapper permits
+at least two workers and its stock Gaussian DWD child has `prediction_jobs=2`, the child may
+score separate existing binary batches concurrently within an outer batch.
+The same applies to a stock `EnsembleKernelDWD` child. The wrapper considers
+outer batches with at least four full child batches, 2,097,152 query–basis
+entries, and 134,217,728 feature coordinates across those entries. The binary scheduler
+checks the query, numerical settings and native threads before starting workers.
+
+With multiple fitted Gaussian DWD pairs, the scheduler counts query–basis
+entries across the entire call by multiplying the number of query rows by the
+sum of the fitted pair basis sizes. Multiplying that total by the number of
+features gives the feature-coordinate count. For stock Gaussian `KernGDWD`
+pairs, including those fitted inside `EnsembleKernelDWD`, the caller scores
+up to 589,824 entries and 3,145,728 feature coordinates. When both totals
+fit, `predict` and `vote_counts` use the original batches on
+the caller. Larger eligible calls start and join a pool within each public call.
+Some larger calls still run faster with `prediction_jobs=1`. Compare settings
+on representative inputs when prediction time matters.
+Worker counts also respect joblib's CPU budget and process affinity on Windows
+and Linux. With one available CPU or an OS access error reading the limit,
+the caller scores all pairs. The scheduler checks the native libraries on
+the caller and on the candidate workers before evaluating pairs. If a library still uses multiple threads,
 the caller evaluates the pairs serially. The same applies to unsupported
 children, nested calls and order-sensitive numerical callbacks. The scheduler
 admits Linux and 64-bit x86 Windows. On Windows it also checks that the caller
 and each worker use the standard floating-point control word, including
 round-to-nearest and gradual underflow. Other modes use the caller's thread.
 NumPy policies that mix warnings and exceptions, request underflow warnings
-or use a callback also select the caller thread. With ordinary warning output,
+or use a callback also select the caller thread. An installed NumPy error handler
+keeps prediction on the caller even when the current policy leaves it idle.
+Warning filters that can invoke application code also keep scoring on the caller.
+With ordinary warning output,
 messages from concurrent pairs can appear in a different order.
+In a multibatch `predict`, the caller selects classes after each batch. If
+class selection uses a custom NumPy hook, later batches honor changes to
+the fitted pairs, voting logic and numerical settings. During ordinary
+execution these later batches run on the caller. With a caller-side Python
+profiler or tracer, or a registered Python monitoring tool, both `predict`
+and `vote_counts` recheck the model, numerical settings and worker limit before
+each batch and start fresh workers when eligible. This can increase profiling
+time. Keep the model and its inputs stable during worker admission and scoring
+for each batch. Checking ordinary NumPy class
+selection for worker reuse adds a one-time cost for a stable configuration
+on the first eligible multibatch prediction. The default one-worker path and
+`vote_counts` skip this check.
 In applications with other active numerical work, configure native limits at process startup
 because threadpoolctl can change process-wide BLAS settings. Study examples always
 set `prediction_jobs=1` for their timed final model.

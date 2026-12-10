@@ -1,7 +1,7 @@
 """Focused controls for the deliberately stricter fixed-source declaration.
 
 The historical predicate below reads unexecuted bytecode only. Source snippets
-are never executed, and its observations do not replace the full fourteen-helper
+are never executed, and its observations do not replace the full selection-helper
 source/code/global contract, exercised separately through copied_policy.
 """
 import ast
@@ -14,7 +14,7 @@ from types import CodeType
 import pytest
 
 from test_selection_policy_contract import copied_policy
-from test_memory_selection_guard import checkpoint
+from test_memory_selection_guard import FUNCTIONS, checkpoint
 
 
 NAME = 'ACCURACY_AGGREGATION'
@@ -157,7 +157,7 @@ def test_full_guard_keeps_code_and_loaded_value_checks(
                for _, options in compiled)
     if accepted:
         assert {name for name, _ in compiled} == {'tune_mnist.py', 'search_support.py'}
-        assert len(checkpoint._SELECTION_COMPILE_EVIDENCE) == 14
+        assert len(checkpoint._SELECTION_COMPILE_EVIDENCE) == len(FUNCTIONS)
     else:
         assert checkpoint._SELECTION_STATE is None
         assert checkpoint._SELECTION_COMPILE_EVIDENCE == ()

@@ -14,13 +14,16 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from dwd.diagnostics import compact_solver_diagnostics_v1 as _compact_solver_diagnostics
 from dwd.gen_kern_dwd import KernGDWD
-from dwd.labels import ExactLabelClassifierMixin, comparison_labels
-from dwd.prediction import single_worker_prediction
+from dwd.labels import ExactLabelClassifierMixin, comparison_labels, preserve_class_labels
+from dwd.prediction import binary_prediction_jobs as _binary_prediction_jobs, single_worker_prediction
+from dwd.preprocessing import check_feature_names, normalize_feature_frame
 
 from ._cache import _CacheIdentityError, _cached_base_stage, _runtime_provenance, _RuntimeVerifier
 from ._failure_context import attach_failure_context, failure_context_scope, uses_implementation
+from ._fit_warnings import warn_for_ensemble_fits
 from .profiling import _profiled, _record_cache_result, _stage
-from ._validation import _label_value, _plain_kernel_options, _reject_complex, _same_classes, _validate_training_data
+from ._validation import (_FeatureScoreMixin, _label_value, _plain_kernel_options,
+                          _reject_complex, _same_classes, _validate_training_data)
 
 
 class IneligibleSelectionError(ValueError):
@@ -51,14 +54,6 @@ _DWD_DECISION_FUNCTION = _dwd_worker_override(KernGDWD.decision_function)
 def _positive_integer(value, name):
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < 1:
         raise ValueError(f"{name} must be a positive integer.")
-    return int(value)
-
-
-def _binary_prediction_jobs(value):
-    if (isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral)
-            or (isinstance(value, np.integer) and value.dtype.kind not in "iu")
-            or value not in (1, 2)):
-        raise ValueError("prediction_jobs must be the integer 1 or 2.")
     return int(value)
 
 
@@ -230,7 +225,7 @@ def _base_diagnostics(model):
 
 
 def _final_solver_policies(model):
-    """Read fitted controls, consulting the compact report for older learners."""
+    """Read fitted controls, consulting the compact report for custom learners."""
     missing = object()
     acceleration = getattr(model, "acceleration_", missing)
     order = getattr(model, "residual_check_order_", missing)
@@ -243,7 +238,7 @@ def _final_solver_policies(model):
     return acceleration, order
 
 
-class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
+class EnsembleKernelDWD(_FeatureScoreMixin, ExactLabelClassifierMixin, BaseEstimator):
     """Fit Chang Cheng's binary ensemble kernel DWD on dense feature rows.
 
     Fit base learners on disjoint blocks of one uniform random permutation.
@@ -283,7 +278,9 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         for named kernels. Callables receive only their explicit keywords.
     stopping : {'objective', 'fixed', 'optimality'}, default='objective'
         Stop each learner on successive objective change, use its update
-        budget, or check stationarity against ``tol``.
+        budget, or check stationarity against ``tol``. A fit emits one
+        ConvergenceWarning when learners exhaust their budget or the optimizer
+        reports stagnation before meeting the requested criterion.
     max_iter : positive int, default=100
         Maximum updates per learner per attempt. Automatic recovery can add
         an attempt, and L-BFGS can stop early.
@@ -419,6 +416,12 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         self.linear_action = linear_action
         self.prediction_jobs = prediction_jobs
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        classes = vars(self).get("classes_")
+        if type(classes) is np.ndarray and classes.dtype.kind == 'O':
+            self.classes_ = preserve_class_labels(classes)
+
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.classifier_tags.multi_class = False
@@ -522,43 +525,32 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         return gamma, kws
 
     def _make_estimator(self, kernel_kws):
-        # Forward the requested concrete policy to every learner. Unsupported
-        # dependencies fail explicitly; no signature-based downgrade or retry.
-        numerical_options = {"affine_computation": self.affine_computation}
-        if self.linear_action == "inverse":
-            numerical_options["linear_action"] = "inverse"
-        if self.rbf_computation == "direct":
-            numerical_options["rbf_computation"] = "direct"
-        if self.exact_recovery == "extended":
-            numerical_options["exact_recovery"] = "extended"
-        # These learners are fresh optimized Schur fits without a supplied
-        # eigenbasis. Forward a concrete value understood by the supported DWD
-        # dependency, including versions that do not yet accept auto here.
+        # Record concrete solver policies on every fresh child, including in
+        # its diagnostics, for these optimized fits without a supplied basis.
         residual_order = self.residual_check_order
         if residual_order == "auto":
             residual_order = ("adaptive" if self.backend in ("auto", "cholesky")
                               else "refinement_first")
-        # Forward a concrete policy supported by the existing dependency.
-        # Raw request and backend already participate in cache/checkpoint keys.
         acceleration = self.acceleration
         if acceleration == "auto":
             acceleration = None if self.backend == "lbfgs" else "restart"
         try:
-            learner = KernGDWD(
+            return KernGDWD(
                 lambd=self.lambd, q=self.q, kernel=self.kernel,
                 kernel_kws=deepcopy(kernel_kws), max_iter=self.max_iter,
                 obj_tol=self.obj_tol, stopping=self.stopping, tol=self.tol,
                 acceleration=acceleration, prediction_batch_size=self.prediction_batch_size,
                 backend=self.backend,
                 initialization="zero", random_state=0,
-                residual_check_order=residual_order, **numerical_options)
-            return learner
+                residual_check_order=residual_order, affine_computation=self.affine_computation,
+                linear_action=self.linear_action, rbf_computation=self.rbf_computation,
+                exact_recovery=self.exact_recovery)
         except TypeError as error:
             raise ImportError(
                 "The installed DWD dependency could not construct a learner with "
                 "the requested numerical computation options. Check the chained "
-                "error and install a supported DWD wheel from the project's "
-                "release assets.") from error
+                "error and use a supported DWD wheel built from the matching "
+                "project sources.") from error
 
     @_profiled("fit")
     def fit(self, X, y):
@@ -672,11 +664,10 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                 except _CacheIdentityError as error:
                     return compute(), False, None, "bypassed: " + str(error)
                 parameters = self.get_params(deep=False).copy()
-                for name in ("sv_selection_ratio", "cache_dir", "random_state", "gamma", "kernel_kws",
+                for name in ("sv_selection_ratio", "cache_dir", "random_state", "gamma",
                              "prediction_jobs"):
                     parameters.pop(name)
                 parameters["kernel_kws"] = kernel_kws
-                parameters["affine_computation_resolved"] = self.affine_computation
                 if self.base_jobs > 1:
                     # The same requested jobs can dispatch native-one workers
                     # on the main thread but preserve the caller's native
@@ -768,7 +759,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                 if not _same_classes(final_model.classes_, classes):
                     raise ValueError("The final DWD must use the same ordered binary labels.")
             context["stage"] = "finalization"
-            self.classes_ = classes
+            self.classes_ = preserve_class_labels(classes)
             self.gamma_ = gamma
             self.affine_computation_ = getattr(final_model, "affine_computation_", "standard")
             self.exact_recovery_ = self.exact_recovery
@@ -813,6 +804,7 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
                         classes, self.training_class_counts_, self.selected_class_counts_)
                 ],
             }
+            warn_for_ensemble_fits([self])
             return self
         except BaseException as error:
             try:
@@ -834,15 +826,19 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         if self.prediction_batch_size is not None:
             _positive_integer(self.prediction_batch_size, "prediction_batch_size")
         _reject_complex(X, "Features")
+        if type(X) is not np.ndarray:
+            X = normalize_feature_frame(X)
         X = validate_data(self, X, reset=False, accept_sparse=False, dtype=np.float64)
         return _prediction_scores(self.final_estimator_, X, self.prediction_batch_size, jobs)
 
     def predict(self, X, *, prediction_jobs=_PREDICTION_JOBS_DEFAULT):
         """Return final-model labels with an optional per-call worker limit of 1 or 2."""
         score = self.decision_function
-        if type(score) is not MethodType or score.__func__ is not _ENSEMBLE_DECISION_FUNCTION:
+        if (type(score) is not MethodType or score.__self__ is not self
+                or score.__func__ is not _ENSEMBLE_DECISION_FUNCTION):
             jobs = self.prediction_jobs if prediction_jobs is _PREDICTION_JOBS_DEFAULT else prediction_jobs
             _binary_prediction_jobs(jobs)
+            check_feature_names(self, X)
             with single_worker_prediction():
                 scores = score(X)
         elif prediction_jobs is _PREDICTION_JOBS_DEFAULT:
@@ -850,6 +846,8 @@ class EnsembleKernelDWD(ExactLabelClassifierMixin, BaseEstimator):
         else:
             scores = score(X, prediction_jobs=prediction_jobs)
         return self.classes_[(scores > 0).astype(int)]
+
+    _schema_checked_predict = predict
 
 
 _ENSEMBLE_DECISION_FUNCTION = EnsembleKernelDWD.decision_function

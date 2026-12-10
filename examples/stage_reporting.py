@@ -4,12 +4,11 @@ Counts describe one cold pass through every requested candidate/seed/fold.
 They do not measure executed work, retries, CPU time, elapsed time or savings.
 This module never fits, transforms, samples, loads caches or reads checkpoints.
 """
-import json
 import math
 from numbers import Integral
 import warnings
 
-from joblib import hash as parameter_hash
+from planner_choices import parameter_hash
 
 import numpy as np
 from sklearn.base import BaseEstimator, clone
@@ -22,7 +21,8 @@ from sklearn.utils.multiclass import check_classification_targets
 from dwd.gen_kern_dwd import KernGDWD
 from dwd.labels import comparison_labels
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
-from search_support import _io_path, preserve_text_sequence, write_json_atomic
+from checkpoint_frozen import owned_candidate_setters
+from search_support import _io_path, preserve_text_sequence, report_json_loads, write_json_atomic
 from near_coordinates import console_notice
 from mnist_preprocessing import UnitPixelScaler
 
@@ -164,7 +164,7 @@ def _unsupported_replacement(parameters):
     return None
 
 
-def workload_plan(pipeline, candidates, y, folds, *, seeds=None, reuse=None):
+def workload_plan(pipeline, candidates, y, folds, *, seeds=None, reuse=None, checkpointing=True):
     """Describe nominal cold learner counts without running any estimator.
 
     Malformed indices/seeds raise ValueError instead of silently changing the
@@ -188,7 +188,13 @@ def workload_plan(pipeline, candidates, y, folds, *, seeds=None, reuse=None):
         model = None
         if reason is None:
             try:
-                effective = clone(pipeline).set_params(**parameters)
+                # Only known trainable estimators reach this branch. A nested
+                # override must never modify the grid while counting its fits.
+                if checkpointing:
+                    with owned_candidate_setters(parameters, ordinary=True) as setters:
+                        effective = clone(pipeline).set_params(**setters)
+                else:
+                    effective = clone(pipeline).set_params(**clone(parameters, safe=False))
                 model, reason = _model_shape(effective)
             except Exception as error:
                 reason = "candidate configuration could not be counted: " + type(error).__name__
@@ -404,7 +410,7 @@ def publish_report(path, factory, *, announce=False):
             if notice is not None:
                 prior_path = _io_path(path)
                 if prior_path.is_file() and prior_path.stat().st_size <= 8 * 1024 * 1024:
-                    previous = json.loads(prior_path.read_text(encoding='utf-8'))
+                    previous = report_json_loads(prior_path.read_text(encoding='utf-8'))
                     prior_coordinates = previous.get('near_coordinates', {})
                     if (coordinates.get('input_identity') is not None
                             and prior_coordinates.get('input_identity') == coordinates['input_identity']):

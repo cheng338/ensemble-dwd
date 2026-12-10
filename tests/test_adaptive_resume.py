@@ -19,7 +19,7 @@ if EXAMPLES not in sys.path:
 import adaptive_search
 import cv_checkpoint
 from cv_checkpoint import CheckpointError
-from search_support import data_fingerprint, new_run_directory
+from search_support import checkpoint_data_fingerprint as data_fingerprint, new_run_directory
 
 
 class InterruptibleSurface(ClassifierMixin, BaseEstimator):

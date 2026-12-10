@@ -1,6 +1,6 @@
 # Choosing Ensemble options
 
-These choices apply to Ensemble DWD 0.4.2.dev3 with its paired DWD dependency. For new DWD fits,
+These choices apply to Ensemble DWD 0.4.2.dev13 with its paired DWD dependency. For new DWD fits,
 `affine_computation='joint'` is the default. Replace explicit affine `'auto'`
 in constructors and search grids with `'joint'`. The separate residual-order
 default is still `'auto'`. See the [upgrade guide](method.md#public-solver-api-upgrade).
@@ -149,6 +149,29 @@ Retained scores/indices can still be sensitive even without base-model objects.
 The following controls belong to the supplied examples. A fresh run without
 `--run` prints a preview; inspect its candidate/fit counts and resource choices
 before launching. They do not introduce internal tuning into the estimators.
+
+In Python, choose `run_adaptive_search(..., checkpointing=True)` when the
+pipeline should see a dense matrix with a common dtype, ordered string column
+names where available, and positional row numbers. This mode supports resume.
+Choose `checkpointing=False` when the pipeline depends on a feature column's
+original dtype, sample index, target container or a genuine frozen predictor.
+Fresh runs repeat interrupted work. A custom calibrator that edits pretrained
+weights needs its own copy on each fold.
+
+For example, a pipeline can scale a `float32` sensor differently if a second
+`float64` column promotes the frame to `float64`, even when both columns are
+selected by name. For one public release, omitting the choice on a new run
+warns when checkpointing changes a training or held-out pandas feature dtype
+or cannot verify one without running application code. The notice identifies
+which inputs changed and which could not be verified. The following public
+release will require an explicit choice for those calls,
+including new studies requesting pair recovery or equivalent-fold reuse.
+A verified resume already has a recorded representation. Choose fresh mode
+if your pipeline relies on row labels or a DataFrame subclass's column
+selection methods, even when the stored column dtypes match. For predictions
+with the fitted result, use
+`predict_adaptive_result(result, X_new)` to apply the same input preparation
+as held-out scoring. [Python input and prediction example](method.md#choosing-inputs-for-adaptive-search)
 
 | Choice | When to use it | Cost and limit |
 |---|---|---|

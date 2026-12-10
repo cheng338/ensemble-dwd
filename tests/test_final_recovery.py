@@ -14,6 +14,8 @@ from path_support import extended_path
 
 import numpy as np
 import pytest
+from joblib import effective_n_jobs
+from joblib.parallel import BACKENDS, SequentialBackend, ThreadingBackend
 from sklearn.base import clone
 from sklearn.pipeline import Pipeline
 from threadpoolctl import threadpool_limits
@@ -128,6 +130,161 @@ def parent(tmp_path, monkeypatch):
     return result
 
 
+class _TrainingClassSurface(PhaseSurface):
+    def predict(self, X):
+        return self.classes_[super().predict(X)]
+
+
+class _InstrumentName(str):
+    def __eq__(self, other):
+        return self.upper() == other.upper() if isinstance(other, str) else NotImplemented
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.upper())
+
+
+class _InstrumentSurface(_TrainingClassSurface):
+    def predict(self, X):
+        prediction = super().predict(X)
+        if np.asarray(X)[0, 0] >= 100:
+            return np.fromiter((_InstrumentName(v.lower()) for v in prediction), dtype=object)
+        return prediction
+
+
+@pytest.mark.parametrize('mode', ['fresh', 'checkpoint', 'recover'])
+def test_custom_text_predictions_count_every_observation_once(tmp_path, monkeypatch, mode):
+    workflow = Workflow(tmp_path, monkeypatch)
+    workflow.pipeline.set_params(ensemble=_InstrumentSurface())
+    workflow.y = np.where(workflow.y, 'B', 'A')
+    workflow.test_X = workflow.test_X[:3]
+    workflow.test_y = np.array(['A', 'B', 'C'], dtype=object)
+    if mode == 'recover':
+        workflow.interrupt_after_handoff()
+        recovery = RecoveryFixture(workflow)
+        protect_cv(monkeypatch)
+        result = recovery.recover()
+        assert recovery.recover(resume=True)['completed'] == result['completed']
+        recovery.unchanged()
+    elif mode == 'checkpoint':
+        result = workflow.run()
+    else:
+        result = adaptive_search.run_adaptive_search(
+            workflow.pipeline, workflow.grid, workflow.X, workflow.y, workflow.test_X, workflow.test_y,
+            workflow.folds, new_run_directory(tmp_path / 'fresh'), config=workflow.config, checkpointing=False)
+    assert sum(n == 3 for n, _ in PhaseSurface.predictions) == 1
+    completed = result['completed']
+    report = completed['held_out_classification']
+    assert report['accuracy'] == completed['held_out_accuracy'] == 2 / 3
+    assert report['balanced_accuracy'] == 2 / 3
+    assert report['per_class'] == [
+        dict(label='A', support=1, predicted_count=2, correct=1, recall=1.),
+        dict(label='B', support=1, predicted_count=1, correct=1, recall=1.),
+        dict(label='C', support=1, predicted_count=0, correct=0, recall=0.)]
+
+
+@pytest.mark.parametrize('kind', [
+    'object-text', 'column', 'sparse-text',
+    pytest.param('string-marker', marks=pytest.mark.skipif(
+        not hasattr(np.dtypes, 'StringDType'), reason='requires NumPy StringDType')),
+])
+def test_recovery_uses_the_accepted_held_out_target(tmp_path, monkeypatch, kind):
+    workflow = Workflow(tmp_path, monkeypatch)
+    workflow.pipeline.set_params(ensemble=_TrainingClassSurface())
+    workflow.y = np.where(workflow.y, 'Y', 'N')
+    truth = np.where(workflow.test_y, 'Y', 'N')
+    expected = 1.
+    if kind == 'object-text':
+        workflow.test_y = truth.astype(object)
+        changed = workflow.test_y.copy()
+        changed[0] = 'Y'
+    elif kind == 'column':
+        workflow.test_y = truth[:, None]
+        changed = truth
+    elif kind == 'sparse-text':
+        # Exercise the DWD snapshot directly even on pandas versions that
+        # disallow construction of a mixed sparse fill and numeric storage.
+        from dwd._validation import _SparseTextObservations
+        changed = truth.astype(object)
+        changed[::2] = 0
+        workflow.test_y = changed.view(_SparseTextObservations)
+        expected = .5
+    else:
+        # Single-character text may also be the very same interned object.
+        dtype = np.dtypes.StringDType(na_object='Y')
+        workflow.test_y = np.array(truth.tolist(), dtype=dtype)
+        changed = truth.astype(np.dtypes.StringDType()).astype(dtype)
+        assert workflow.test_y.tolist() == changed.tolist()
+        nullable = np.dtypes.StringDType(na_object=None)
+        assert workflow.test_y.astype(nullable)[1] is None
+        assert changed.astype(nullable)[1] == 'Y'
+
+    workflow.interrupt_after_handoff()
+    parent = RecoveryFixture(workflow)
+    protect_cv(monkeypatch)
+    with pytest.raises(cv_checkpoint.CheckpointError, match='data differs'):
+        parent.recover(y_test=changed)
+    assert event_counts(workflow) == (6, 0, 0)
+    assert not (workflow.root / 'attempt').exists() and not parent.barrier.exists()
+    result = parent.recover()
+    assert result['completed']['held_out_accuracy'] == expected
+    assert parent.recover(resume=True)['completed'] == result['completed']
+    assert event_counts(workflow) == (6, 1, 1)
+    parent.unchanged()
+
+
+def test_recovery_predict_cannot_mutate_the_accepted_boxed_truth(tmp_path, monkeypatch):
+    workflow = Workflow(tmp_path, monkeypatch)
+    cells = np.fromiter((np.array(i) for i in workflow.test_y), dtype=object)
+    workflow.test_y = cells
+    predict = PhaseSurface.predict
+
+    def mutate_on_held_out(self, X):
+        if len(X) == len(cells):
+            cells[0][()] = 1
+        return predict(self, X)
+
+    monkeypatch.setattr(PhaseSurface, 'predict', mutate_on_held_out)
+    workflow.interrupt_after_handoff()
+    parent = RecoveryFixture(workflow)
+    protect_cv(monkeypatch)
+    assert parent.recover()['completed']['held_out_accuracy'] == 1.
+    assert cells[0].item() == 1
+    assert event_counts(workflow) == (6, 1, 1)
+    with pytest.raises(cv_checkpoint.CheckpointError, match='data differs'):
+        parent.recover(resume=True)
+    parent.unchanged()
+
+
+@pytest.mark.parametrize('accepted', [np.str_('keep'), 'keep\0'], ids=['numpy-prefix', 'python-exact'])
+def test_recovery_checks_original_numpy_parameter_before_cloning(tmp_path, monkeypatch, accepted):
+    from sklearn.compose import ColumnTransformer
+
+    workflow = Workflow(tmp_path, monkeypatch)
+    selector = ColumnTransformer([(accepted, 'passthrough', [0, 1])])
+    workflow.pipeline.set_params(transform=selector)
+    workflow.interrupt_after_handoff()
+    parent = RecoveryFixture(workflow)
+    protect_cv(monkeypatch)
+    changed = clone(parent.model)
+    changed.set_params(transform__transformers=[(np.str_('keep\0'), 'passthrough', [0, 1])])
+    counts = event_counts(workflow)
+    with monkeypatch.context() as patch:
+        patch.setattr(phase_threads, 'clone_final_model', lambda *a, **kw: pytest.fail('Unexpected clone'))
+        with pytest.raises(cv_checkpoint.CheckpointError, match='trailing NUL'):
+            parent.recover(final_pipeline=changed)
+    assert event_counts(workflow) == counts
+    assert not (parent.w.root / 'attempt').exists()
+    assert not parent.barrier.exists()
+    parent.unchanged()
+    result = parent.recover()
+    assert result['completed']['held_out_accuracy'] == 1.
+    assert event_counts(workflow) == (counts[0], 1, 1)
+    parent.unchanged()
+
+
 def test_persisted_handoff_roundtrip_preserves_original_typed_heldout_identity(parent):
     folder = parent.source / 'cv-checkpoints'
     parent_record = json.loads((folder / 'identity.json').read_text())['payload']
@@ -148,6 +305,72 @@ def test_persisted_handoff_roundtrip_preserves_original_typed_heldout_identity(p
     assert event_counts(parent.w) == (6, 0, 0)
     assert not parent.barrier.exists()
     parent.unchanged()
+
+
+def test_named_recovery_checks_train_and_held_out_schema_before_refit(tmp_path, monkeypatch):
+    import pandas as pd
+    from sklearn.preprocessing import StandardScaler
+
+    workflow = Workflow(tmp_path, monkeypatch)
+    columns = pd.Index(["row", np.str_("label\0")], dtype=object)
+    workflow.X = pd.DataFrame(workflow.X, columns=columns)
+    workflow.test_X = pd.DataFrame(workflow.test_X, columns=columns)
+    scaler = StandardScaler(with_mean=False, with_std=False).set_output(transform='pandas')
+    workflow.pipeline.set_params(transform=scaler)
+    workflow.interrupt_after_handoff()
+    recovery = RecoveryFixture(workflow)
+    protect_cv(monkeypatch)
+
+    changed = clone(recovery.model)
+    changed.named_steps['transform'].set_output(transform='default')
+    with pytest.raises(cv_checkpoint.CheckpointError, match='configured pipeline differs'):
+        recovery.recover(final_pipeline=changed)
+    assert not recovery.barrier.exists()
+    for key, frame in (("X_train", workflow.X), ("X_test", workflow.test_X)):
+        # Identical numerical bytes, different feature identities.
+        with pytest.raises((cv_checkpoint.CheckpointError, ValueError)):
+            recovery.recover(**{key: frame.set_axis(["row", "replacement"], axis=1)})
+        assert not recovery.barrier.exists()
+        assert workflow.final_count == workflow.held_out_count == 0
+
+    # Some pandas versions repack the numeric data in set_axis. This
+    # comparison changes only the spelling from a NumPy to a Python string.
+    query = workflow.test_X.copy(deep=False)
+    query.columns = ["row", "label\0"]
+    assert query.to_numpy().strides == workflow.test_X.to_numpy().strides
+    values = query.to_numpy()
+    order = 'F' if values.flags.c_contiguous else 'C'
+    repacked = pd.DataFrame(np.array(values, order=order), columns=query.columns, copy=False)
+    assert repacked.to_numpy().strides != values.strides
+    with pytest.raises(cv_checkpoint.CheckpointError, match='data differs'):
+        recovery.recover(X_test=repacked)
+    assert workflow.final_count == workflow.held_out_count == 0 and not recovery.barrier.exists()
+    result = recovery.recover(X_test=query)
+    assert result["completed"]["held_out_accuracy"] == 1.
+    assert list(result["model"].feature_names_in_) == list(query.columns)
+    with pytest.raises(ValueError, match="order"):
+        result["model"].predict(query.iloc[:, ::-1])
+    recovery.unchanged()
+
+
+def test_recover_non_native_named_features_with_column_selection(tmp_path, monkeypatch):
+    import pandas as pd
+    from sklearn.compose import ColumnTransformer
+
+    workflow = Workflow(tmp_path, monkeypatch)
+    dtype = np.dtype('i4').newbyteorder('S')
+    columns = ['row', 'label']
+    workflow.X = pd.DataFrame(workflow.X.astype(dtype), columns=columns)
+    workflow.test_X = pd.DataFrame(workflow.test_X.astype(dtype), columns=columns)
+    workflow.pipeline.set_params(transform=ColumnTransformer([('selected', 'passthrough', columns)]))
+    workflow.interrupt_after_handoff()
+    recovery = RecoveryFixture(workflow)
+    protect_cv(monkeypatch)
+    with pytest.raises(cv_checkpoint.CheckpointError, match='data differs'):
+        recovery.recover(X_test=workflow.test_X.astype(dtype.newbyteorder('=')))
+    assert not recovery.barrier.exists()
+    assert recovery.recover()['completed']['held_out_accuracy'] == 1.
+    recovery.unchanged()
 
 
 def test_rechecksummed_heldout_tamper_does_not_change_parent_authority(parent):
@@ -448,6 +671,36 @@ def test_failed_diagnostics_or_refit_publication_leaves_scoring_unclaimed(
     assert payload['phase'] == 'final_diagnostics'
     assert payload['exception_type'] == type(original).__name__
     assert payload['message'] == str(original)
+    parent.unchanged()
+
+
+def test_recovery_checks_backend_before_reserving_prediction(parent, monkeypatch):
+    write = final_recovery._immutable
+    with monkeypatch.context() as changed:
+        def change_after_refit(path, payload):
+            result = write(path, payload)
+            if Path(path).parent.name == 'refits':
+                changed.setattr(SequentialBackend, 'effective_n_jobs', lambda self, n_jobs: 2)
+            return result
+
+        changed.setattr(final_recovery, '_immutable', change_after_refit)
+        with pytest.raises(RuntimeError, match='standard sequential joblib backend'):
+            parent.recover()
+    assert event_counts(parent.w) == (6, 1, 0)
+    assert not parent.barrier.exists()
+    parent.unchanged()
+
+    predict = PhaseSurface.predict
+    def verify_prediction(self, X):
+        assert parent.barrier.is_file() and effective_n_jobs(2) == 1
+        return predict(self, X)
+
+    monkeypatch.setitem(BACKENDS, 'sequential', ThreadingBackend)
+    monkeypatch.setattr(PhaseSurface, 'predict', verify_prediction)
+    first = parent.recover(resume=True)
+    assert first['completed']['held_out_accuracy'] == 1.
+    assert parent.recover(resume=True)['resumed_completed']
+    assert event_counts(parent.w) == (6, 2, 1)
     parent.unchanged()
 
 

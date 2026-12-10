@@ -14,7 +14,7 @@ importable source root.
 
 ## Testing a development checkout
 
-From the Ensemble checkout root, with DWD 2.0.3.dev3 in `../dwd`, use a
+From the Ensemble checkout root, with DWD 2.0.3.dev13 in `../dwd`, use a
 fresh development or CI environment. These commands work in POSIX shell,
 PowerShell and Command Prompt. The default DWD source build requires a C
 compiler and linker. For the portable build, use the [checkout recipe](../README.md#install-this-checkout)
@@ -53,8 +53,8 @@ Ubuntu 3.12 installs the paired DWD wheel with its `socp` extra and pins Clarabe
 0.11.0 for its FAER backend. This job builds the Ensemble sdist, compares its
 tests and fixtures with tracked checkout bytes, then builds the wheel and the
 detached test bundle from the verified extraction. It checks the README body,
-metadata separator and unconditional DWD compatibility range in both distributions.
-The selected DWD wheel's version must satisfy that range.
+metadata separator and unconditional DWD minimum in both distributions.
+The selected DWD wheel's version must meet that minimum.
 
 Each job checks dependency consistency and runs the complete detached suite
 once. On Ubuntu 3.12, the modules that use optional conic solvers run in a
@@ -69,7 +69,7 @@ reducer ran in both the Ensemble base and final learners.
 ## Prepare the paired artifacts
 
 - Use the source and tests that produced the selected wheels. This checkout
-  requires DWD 2.0.3.dev3 or a compatible later version below 2.1.
+  requires DWD 2.0.3.dev13 or later.
   See the [DWD compatibility guide](dwd-compatibility.md) for qualification
   of additional builds.
   For the earlier Ensemble DWD 0.4.0 and DWD 2.0.1 wheels, use the

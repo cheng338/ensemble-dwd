@@ -5,14 +5,14 @@ import warnings
 import numpy as np
 import pytest
 from joblib import Parallel, cpu_count, delayed, effective_n_jobs, parallel_config
-from joblib.parallel import ThreadingBackend
+from joblib.parallel import SequentialBackend, ThreadingBackend
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
 from threadpoolctl import threadpool_limits
 
 from dwd.gen_kern_dwd import KernGDWD
-from ensemble_dwd import EnsembleKernelDWD
+from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
 from test_execution_runtime_roles import cp
 from phase_threads import timed_model_phase
 
@@ -167,13 +167,40 @@ def test_default_modes_preserve_explicit_jobs_and_honor_sequential_caps(tmp_path
                 pytest.fail('Different inner worker policy reused completed folds')
 
 
+@pytest.mark.parametrize('provider_error', ['os', 'psutil'])
+def test_unreadable_fold_cpu_count_keeps_inner_jobs_sequential(tmp_path, monkeypatch, provider_error):
+    import psutil
+
+    def denied():
+        raise PermissionError() if provider_error == 'os' else psutil.AccessDenied()
+
+    model = FoldJobsClassifier(explicit_workers=False)
+    with parallel_config(backend='threading'), monkeypatch.context() as blocked:
+        blocked.setattr(cp, 'cpu_count', denied)
+        with session(tmp_path, model, 1) as store:
+            assert store.identity['fold_joblib'] == {'backend': 'sequential'}
+            assert store.search({}).checkpoint_summary_['new_folds'] == 2
+            receipts = {p: p.read_bytes() for p in (store.folder / 'folds').glob('*.json')}
+            assert len(receipts) == 2
+        with session(tmp_path, model, 1, resume=True) as store:
+            assert store.search({}).checkpoint_summary_['reused_folds'] == 2
+            assert all(p.read_bytes() == content for p, content in receipts.items())
+        with pytest.raises(cp.CheckpointError, match='Worker joblib CPU count could not be verified'):
+            cp._check_fold_capacity({'backend': 'threading', 'cpu_count': 2})
+    with parallel_config(backend='threading'), pytest.raises(cp.CheckpointError, match='identity changed'):
+        with session(tmp_path, model, 1, resume=True):
+            pytest.fail('Resumed sequential folds with a different inner worker policy')
+
+
 def test_relative_worker_requests_bind_joblib_cpu_count(tmp_path, monkeypatch):
     if cpu_count() < 2:
         pytest.skip('Two visible CPUs are required to change joblib capacity')
     model = FoldJobsClassifier()
     with parallel_config(backend='threading'), session(tmp_path, model, 1) as store:
         policy = store.identity['fold_joblib']
-        assert policy == {'backend': 'threading', 'cpu_count': effective_n_jobs(-1)}
+        assert policy['backend'] == 'threading'
+        assert policy['cpu_count'] == effective_n_jobs(-1)
+        assert policy.get('pair_worker_cpus', policy['cpu_count']) == cp.available_worker_cpus()
         with monkeypatch.context() as limited:
             limited.setenv('LOKY_MAX_CPU_COUNT', '1')
             assert effective_n_jobs(-1) == 1
@@ -182,6 +209,199 @@ def test_relative_worker_requests_bind_joblib_cpu_count(tmp_path, monkeypatch):
             with pytest.raises(cp.CheckpointError, match='Fold joblib policy changed'):
                 store.search({})
         assert store.search({}).checkpoint_summary_['new_folds'] == 2
+    with monkeypatch.context() as denied:
+        def unreadable():
+            raise PermissionError
+
+        denied.setattr(cp, 'cpu_count', unreadable)
+        with parallel_config(backend='threading'), pytest.raises(cp.CheckpointError, match='identity changed'):
+            with session(tmp_path, model, 1, resume=True):
+                pytest.fail('Resumed threaded folds under an unreadable worker capacity')
+
+
+def test_invalid_cpu_configuration_during_fold_policy_selection(monkeypatch):
+    monkeypatch.setenv('LOKY_MAX_CPU_COUNT', 'invalid')
+    with parallel_config(backend='threading'), pytest.raises(ValueError):
+        cp._fold_joblib_policy()
+
+
+def test_thread_lifecycle_hook_changes_policy_before_complete_or_partial_replay(tmp_path, monkeypatch):
+    method = ThreadingBackend.start_call
+
+    def forward(backend):
+        return method(backend)
+
+    model = FoldJobsClassifier()
+    with session(tmp_path / 'ordinary', model, 1) as store:
+        threaded = store.identity['fold_joblib']
+        assert threaded['backend'] == 'threading'
+        assert store.search({}).checkpoint_summary_['new_folds'] == 2
+        saved = {p: p.read_bytes() for p in (store.folder / 'folds').glob('*.json')}
+        with monkeypatch.context() as changed:
+            changed.setattr(ThreadingBackend, 'start_call', forward)
+            with pytest.raises(cp.CheckpointError, match='threading backend'):
+                cp._check_fold_capacity(threaded)
+            with pytest.raises(cp.CheckpointError, match='Fold joblib policy changed'):
+                store.search({})
+    with monkeypatch.context() as changed:
+        changed.setattr(ThreadingBackend, 'start_call', forward)
+        for complete in (True, False):
+            if not complete:
+                omitted = next(iter(saved))
+                omitted.rename(tmp_path / 'omitted.json')
+            with pytest.raises(cp.CheckpointError, match='identity changed'):
+                with session(tmp_path / 'ordinary', model, 1, resume=True):
+                    pytest.fail('Resumed after the threading policy changed')
+            assert all(p.read_bytes() == data for p, data in saved.items() if p.exists())
+        with session(tmp_path / 'inline', FoldJobsClassifier(explicit_workers=False), 1) as store:
+            assert store.identity['fold_joblib'] == {'backend': 'sequential'}
+            assert store.search({}).checkpoint_summary_['new_folds'] == 2
+            assert store.search({}).checkpoint_summary_['reused_folds'] == 2
+
+
+def test_modified_sequential_backend_cannot_admit_or_reuse_strict_kernel_folds(tmp_path, monkeypatch):
+    original = SequentialBackend.effective_n_jobs
+
+    def force_threads(backend, n_jobs):
+        return 2 if n_jobs == 2 else original(backend, n_jobs)
+
+    model = laplacian(1., n_jobs=2)
+    threaded = cp._fold_joblib_policy()
+    assert threaded['backend'] == 'threading'
+    with monkeypatch.context() as changed:
+        changed.setattr(SequentialBackend, 'effective_n_jobs', force_threads)
+        with pytest.raises(cp.CheckpointError, match='standard sequential backend'):
+            cp._fold_joblib_policy()
+        with pytest.raises(cp.CheckpointError, match='standard sequential backend'):
+            cp._check_fold_capacity(threaded)
+    with np.errstate(under='raise'):
+        policy = cp._fold_joblib_policy()
+        assert policy == {'backend': 'sequential'}
+        with monkeypatch.context() as changed:
+            changed.setattr(SequentialBackend, 'effective_n_jobs', force_threads)
+            with pytest.raises(cp.CheckpointError, match='standard sequential backend'):
+                cp._check_fold_capacity(policy)
+            with pytest.raises(cp.CheckpointError, match='standard sequential backend'):
+                with session(tmp_path, model, 1) as store:
+                    store.search({})
+            assert not list(tmp_path.rglob('folds/*.json'))
+        with session(tmp_path, model, 1) as store:
+            with pytest.raises(FloatingPointError, match='underflow'):
+                store.search({})
+
+
+def test_changed_pair_capacity_blocks_fold_reuse_with_same_joblib_count(tmp_path, monkeypatch):
+    import ensemble_dwd.multiclass as multiclass
+
+    # A process affinity change can affect OvO while joblib observes the same count.
+    capacity = 1
+    monkeypatch.setattr(cp, 'cpu_count', lambda: 4)
+    monkeypatch.setattr(cp, 'available_worker_cpus', lambda: capacity)
+    monkeypatch.setattr(multiclass, 'available_worker_cpus', lambda: capacity)
+    x = np.arange(72.).reshape(36, 2)
+    y = np.repeat([0, 1, 2], [18, 12, 6])
+    folds = list(StratifiedKFold(2).split(x, y))
+    model = OvOClassifier(laplacian(1e-4), n_jobs=-1)
+
+    with cp.CheckpointedCV(tmp_path, model, x, y, folds) as store:
+        policy = store.identity['fold_joblib']
+        assert policy == {'backend': 'threading', 'cpu_count': 4, 'pair_worker_cpus': 1}
+        assert store.search({}).checkpoint_summary_['new_folds'] == 2
+        saved = {p: p.read_bytes() for p in (store.folder / 'folds').glob('*.json')}
+        assert len(saved) == 2
+        assert store.search({}).checkpoint_summary_['reused_folds'] == 2
+        capacity = 2
+        with pytest.raises(cp.CheckpointError, match='pair fitting'):
+            cp._check_fold_capacity(policy)
+        with pytest.raises(cp.CheckpointError, match='Fold joblib policy changed'):
+            store.search({})
+    with pytest.raises(cp.CheckpointError, match='identity changed'):
+        with cp.CheckpointedCV(tmp_path, model, x, y, folds, resume=True):
+            pytest.fail('Reused folds with a different pair-fitting capacity')
+    assert all(p.read_bytes() == data for p, data in saved.items())
+
+
+def test_replaced_kernel_resolver_blocks_fresh_and_replayed_strict_folds(tmp_path, monkeypatch):
+    from sklearn.metrics import pairwise
+
+    model = laplacian(1., n_jobs=2)
+    x = np.arange(8, dtype=float)[:, None] / 10
+    folds = [(np.arange(4), [4, 5]), (np.arange(6), [6, 7])]
+    y = np.tile([0, 1], 4)
+    original = pairwise.effective_n_jobs
+    def widen(n_jobs):
+        return 2 if n_jobs == 2 else original(n_jobs)
+
+    def open_run(name, data, resume=False):
+        return cp.CheckpointedCV(tmp_path / name, model, data, y, folds,
+                                 resume=resume, error_policy='raise')
+
+    with np.errstate(under='raise'):
+        with open_run('complete', x) as store:
+            assert store.search({}).checkpoint_summary_['new_folds'] == 2
+            completed = {p: p.read_bytes() for p in (store.folder / 'folds').glob('*.json')}
+            with monkeypatch.context() as changed:
+                changed.setattr(pairwise, 'effective_n_jobs', widen)
+                with pytest.raises(cp.CheckpointError, match='sequential kernel dispatch'):
+                    store.search({})
+        far = x.copy()
+        far[6:] += 1000.  # Only the second validation fold underflows.
+        with open_run('partial', far) as store, pytest.raises(FloatingPointError, match='underflow'):
+            store.search({})
+        retained, = (store.folder / 'folds').glob('*.json')
+        before = retained.read_bytes()
+        with monkeypatch.context() as changed:
+            changed.setattr(pairwise, 'effective_n_jobs', widen)
+            for name, data, resume in [('fresh', far, False), ('complete', x, True), ('partial', far, True)]:
+                with pytest.raises(cp.CheckpointError, match='sequential kernel dispatch'):
+                    with open_run(name, data, resume) as run:
+                        run.search({})
+        assert not list((tmp_path / 'fresh').rglob('folds/*.json'))
+        with open_run('partial', far, True) as store, pytest.raises(FloatingPointError, match='underflow'):
+            store.search({})
+        assert list((store.folder / 'folds').glob('*.json')) == [retained]
+        assert retained.read_bytes() == before
+        with open_run('complete', x, True) as store:
+            assert store.search({}).checkpoint_summary_['reused_folds'] == 2
+        assert all(p.read_bytes() == data for p, data in completed.items())
+
+
+def test_opaque_named_thread_dispatch_allows_only_verified_inline_folds(tmp_path, monkeypatch):
+    from sklearn.metrics import pairwise
+
+    model = laplacian(1e-4, n_jobs=2)
+    with session(tmp_path / 'saved', model, 1) as store:
+        policy = dict(store.identity['fold_joblib'])
+        assert policy['backend'] == 'threading'
+        expected = store.search({}).cv_results_['mean_test_score']
+        saved = {p: p.read_bytes() for p in (store.folder / 'folds').glob('*.json')}
+        assert len(saved) == 2
+
+    class DifferentExecutor(pairwise.Parallel):
+        def __call__(self, tasks):
+            raise RuntimeError('alternate sklearn kernel executor')
+
+    with monkeypatch.context() as changed:
+        changed.setattr(pairwise, 'Parallel', DifferentExecutor)
+        with parallel_config(backend='threading'), pytest.raises(RuntimeError, match='alternate sklearn'):
+            model.fit(X, Y)
+        backend = ThreadingBackend(nesting_level=1)
+        with parallel_config(backend=backend, n_jobs=1), pytest.raises(cp.CheckpointError, match='named-kernel dispatch'):
+            cp._check_fold_capacity(policy, backend=backend)
+        for complete in (True, False):
+            if not complete:
+                next(iter(saved)).rename(tmp_path / 'withheld.json')
+            with pytest.raises(cp.CheckpointError, match='fold_joblib'):
+                with session(tmp_path / 'saved', model, 1, resume=True):
+                    pytest.fail('Replayed threaded folds under different kernel dispatch.')
+            assert all(p.read_bytes() == data for p, data in saved.items() if p.exists())
+        with session(tmp_path / 'inline', model, 1) as store:
+            assert store.identity['fold_joblib'] == {'backend': 'sequential'}
+            result = store.search({})
+            np.testing.assert_array_equal(result.cv_results_['mean_test_score'], expected)
+            assert store.search({}).checkpoint_summary_['reused_folds'] == 2
+    with session(tmp_path / 'saved', model, 1, resume=True) as store:
+        assert store.search({}).checkpoint_summary_['reused_folds'] == 1
 
 
 class CreatesStockEnsemble(ClassifierMixin, BaseEstimator):

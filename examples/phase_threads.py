@@ -14,12 +14,15 @@ from types import MethodType
 
 import numpy as np
 from joblib import parallel_config
+from joblib.parallel import SequentialBackend, get_active_backend
 from sklearn.base import BaseEstimator, MetaEstimatorMixin
 from sklearn.feature_selection import SelectFromModel
 from sklearn.pipeline import Pipeline
 from threadpoolctl import threadpool_limits
 from dwd.gen_kern_dwd import KernGDWD, KernGDWDCV
+from dwd.runtime import named_kernel_worker_count_v1
 from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
+from ensemble_dwd.multiclass import _stock_pool_class
 
 
 def validate_final_native_threads(value, estimator=None):
@@ -307,11 +310,26 @@ def _configure_conic_refit(nodes, receipt, accepted_cap):
         receipt['conic_threads']['cvxpy_cpp_threads'] = 1
 
 
+def _inline_kernel_dispatch(backend):
+    # A shared-memory requirement may redirect backend selection. Also check
+    # the kernel's actual resolver with an explicit parallel request.
+    return get_active_backend()[0] is backend and named_kernel_worker_count_v1(2) == 1
+
+
 @contextmanager
 def timed_model_phase():
     """Limit ambient joblib work and all native pools loaded at phase entry."""
-    with parallel_config(backend='sequential', n_jobs=1), threadpool_limits(limits=1):
+    # A public joblib registration can replace the backend named 'sequential'.
+    # Named pairwise kernels can request their own jobs during fit and scoring.
+    if not _stock_pool_class(SequentialBackend):
+        raise RuntimeError('Timed model work requires the standard sequential joblib backend.')
+    backend = SequentialBackend()
+    with parallel_config(backend=backend, n_jobs=1), threadpool_limits(limits=1):
+        if not _inline_kernel_dispatch(backend):
+            raise RuntimeError('Timed model work could not verify sequential kernel dispatch.')
         yield
+        if not _stock_pool_class(SequentialBackend) or not _inline_kernel_dispatch(backend):
+            raise RuntimeError('The sequential joblib backend changed during timed model work.')
 
 
 def _cli_final_threads(value):

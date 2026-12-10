@@ -30,7 +30,9 @@ def sources():
 def extracted(config, namespace):
     """Run the actual method code with explicit, isolated control globals."""
     namespace.update(ExitStack=ExitStack, sys=sys, os=os,
+                     checkpoint_admission=config['module'].checkpoint_admission,
                      _fold_joblib_policy=config['module']._fold_joblib_policy,
+                     _worker_parameters=config['module']._worker_parameters,
                      _capture_worker_config=config['module']._capture_worker_config)
     for class_name, methods in (
             ('_EntryImportPreparation', ('__init__', 'start', 'probe', 'close')),
@@ -169,7 +171,8 @@ def harness(sources, tmp_path):
     def make(jobs=3, resume=False, existing=False):
         instance = ns['CheckpointedCV']()
         instance.__dict__.update(folder=tmp_path/'cv-checkpoints', lease=None, token=None, identity=None,
-            jobs=jobs, resume=resume, estimator='estimator', X='X', y='y', folds=[('train', 'validation')],
+            jobs=jobs, resume=resume, estimator='estimator', _frozen_template=False,
+            X='X', y='y', folds=[('train', 'validation')],
             error_policy='nan', provenance={}, pair_recovery=False, reuse_equivalent_folds=False, cv_seeds=None)
         state.instance = instance
         if existing:
@@ -395,11 +398,17 @@ def _real_namespace(sources, folder):
 
 def _wait(path):
     deadline = time.monotonic() + 30
-    while not path.is_file():
-        if time.monotonic() > deadline:
-            raise AssertionError('real synthetic import never started')
+    while True:
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError as error:
+            if time.monotonic() >= deadline:
+                raise AssertionError('real synthetic import never started') from error
+        except PermissionError:
+            # Windows can briefly deny a read as the worker publishes its marker.
+            if os.name != 'nt' or time.monotonic() >= deadline:
+                raise
         time.sleep(.01)
-    return json.loads(path.read_text())
 
 
 def _worker_identities(preparation):

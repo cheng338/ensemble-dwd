@@ -343,9 +343,9 @@ class AdaptiveWorkReportingTests(WorkReportingFixture):
 
     def test_other_seed_parameter_leaves_terminal_sampling_seed_fixed(self):
         pipeline = Pipeline([('features', RBFSampler(random_state=29)), self.pipeline().steps[-1]])
-        checkpoint = SimpleNamespace(estimator=pipeline, identity={'data': {}, 'folds': []})
         report = adaptive_search._sampling_protocol(
-            checkpoint, {'features__gamma': [.5]}, 'features__random_state', (3, 5), 29, False)
+            pipeline, {'features__gamma': [.5]}, 'features__random_state', (3, 5), 29, False,
+            training_data={}, folds=[])
         self.assertEqual(report['seed_parameter'], 'ensemble__random_state')
         self.assertEqual(report['cv']['seeds'], [7])
         self.assertEqual(report['final_refit']['seed'], 7)

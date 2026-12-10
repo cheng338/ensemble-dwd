@@ -148,6 +148,48 @@ def test_comparisons_use_original_object_representatives():
     assert all(any(label is row for row in rows) for label in model.classes_)
 
 
+def test_string_dtype_missing_marker_includes_each_pair_row_once():
+    if not hasattr(getattr(np, "dtypes", None), "StringDType"):
+        pytest.skip("requires NumPy StringDType")
+    from sklearn.tree import DecisionTreeClassifier
+
+    class Missing(str):
+        __hash__ = None
+
+        def __eq__(self, other):
+            return other in ("a", "b", "z") if type(other) is str else self is other
+
+    labels = np.array(list("abcdabc"), dtype="U1").astype(
+        np.dtypes.StringDType(na_object=Missing("z")))
+    X = np.arange(len(labels))[:, None]
+    model = OvOClassifier(DecisionTreeClassifier(random_state=0)).fit(X, labels)
+    np.testing.assert_array_equal(model.pair_indices_[0], [0, 1, 4, 5])
+    assert model.estimators_[0].tree_.n_node_samples[0] == 4
+
+
+def test_overlapping_object_comparisons_include_each_pair_row_once():
+    class Overlap(str):
+        def __eq__(self, other):
+            return str.__eq__(self, other) or (str.__eq__(self, "a") and str.__eq__(other, "b"))
+
+        def __ne__(self, other):
+            return not self == other
+
+        __hash__ = None
+
+    labels = [Overlap(value) for value in "cbabdcabcabcbba"]
+    X = np.arange(len(labels))[:, None]
+    model = OvOClassifier(KernMD()).fit(X, np.fromiter(labels, dtype=object))
+    assert [str(c) for c in model.classes_] == list("abcd")
+    for (first, second), rows, child in zip(
+            model.pairs_, model.pair_indices_, model.estimators_, strict=True):
+        expected = [i for i, label in enumerate(labels) if label == first or label == second]
+        np.testing.assert_array_equal(rows, expected)
+        np.testing.assert_array_equal(child._Xfit, X[expected])
+        np.testing.assert_array_equal(np.sign(child.dual_coef_[0]),
+                                      [1 if labels[i] == first else -1 for i in expected])
+
+
 def test_object_binary_failure_counts():
     y = np.fromiter(["q", "q\0", "q", "q\0", "q"], dtype=object)
     model = EnsembleKernelDWD(sv_selection_ratio=.2)

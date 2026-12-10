@@ -1,8 +1,29 @@
 """Observe complete training-set fits in the adaptive workflow tests."""
 from contextlib import contextmanager
+from inspect import unwrap
+import sys
 from unittest.mock import patch
 
 import numpy as np
+
+
+@contextmanager
+def observe_method_calls(methods):
+    """Observe estimator calls without replacing the methods under test."""
+    callbacks = {unwrap(method).__code__: callback for method, callback in methods.items()}
+    previous = sys.getprofile()
+
+    def observe(frame, event, value):
+        if event == 'call' and frame.f_code in callbacks:
+            callbacks[frame.f_code](frame.f_locals)
+        if previous is not None:
+            previous(frame, event, value)
+
+    sys.setprofile(observe)
+    try:
+        yield
+    finally:
+        sys.setprofile(previous)
 
 
 @contextmanager

@@ -8,10 +8,9 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Mapping
 from fractions import Fraction
-import math
-from numbers import Integral, Real
+from numbers import Integral
 
-from joblib import hash as parameter_hash
+from planner_choices import parameter_hash, positive_binary64
 import numpy as np
 
 
@@ -24,29 +23,9 @@ def _limit(value, name):
     return int(value)
 
 
-def _positive_float(value):
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
-        raise ValueError("A reported coordinate must be a finite positive binary64 real number.")
-    try:
-        number = float(value)
-    except (OverflowError, ValueError, TypeError) as error:
-        raise ValueError("A reported coordinate must be a finite positive binary64 real number.") from error
-    if not math.isfinite(number) or number <= 0:
-        raise ValueError("A reported coordinate must be a finite positive binary64 real number.")
-    if isinstance(value, Integral):
-        exact = Fraction(int(value))
-    elif hasattr(value, "as_integer_ratio"):
-        exact = Fraction(*value.as_integer_ratio())
-    else:
-        exact = Fraction(value)
-    if exact != Fraction(number):
-        raise ValueError("A reported coordinate must be exactly representable as binary64.")
-    return number
-
-
 def close_distinct(first, second):
     """Exact observation test: 0 < (upper-lower)/upper <= 1e-14."""
-    lower, upper = sorted((_positive_float(first), _positive_float(second)))
+    lower, upper = sorted((positive_binary64(first), positive_binary64(second)))
     return lower != upper and Fraction(upper) - Fraction(lower) <= THRESHOLD * Fraction(upper)
 
 
@@ -58,8 +37,8 @@ def axis_report(values, max_details=6, *, previous=()):
     counted without enumerating every pair; only bounded details are sampled.
     """
     max_details = _limit(max_details, "max_details")
-    old = {_positive_float(value) for value in previous}
-    current = {_positive_float(value) for value in values}
+    old = {positive_binary64(value) for value in previous}
+    current = {positive_binary64(value) for value in values}
     ordered = sorted(current | old)
     exact = [Fraction(value) for value in ordered]
     new_positions = [index for index, value in enumerate(ordered) if value not in old]
@@ -166,7 +145,7 @@ def disclose(candidates, axes, *, previous=(), max_details=6, max_pair_checks=25
         for axis in axes:
             if axis not in row:
                 raise ValueError("Each reported candidate must contain axis " + axis + ".")
-            _positive_float(row[axis])
+            positive_binary64(row[axis])
     current_keys = {parameter_hash(row) for row in current}
     previous_keys = {parameter_hash(row) for row in history}
     result = {"threshold": "1e-14", "relative_separation_definition": "(upper-lower)/upper",

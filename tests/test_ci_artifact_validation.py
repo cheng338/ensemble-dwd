@@ -87,7 +87,7 @@ class InstalledArtifactTests(unittest.TestCase):
     def test_installer_preserves_explicit_dwd_artifact_in_the_same_resolution(self):
         paired = self.root / 'paired'
         paired.mkdir()
-        dwd = paired / 'dwd-2.0.3.dev3-py3-none-any.whl'
+        dwd = paired / 'dwd-2.0.3.dev13-py3-none-any.whl'
         dwd.touch()
         with patch.object(sys, 'argv', ['ci_artifacts.py', 'install', '--wheel-dir',
                                       str(self.root), '--extras', 'test',

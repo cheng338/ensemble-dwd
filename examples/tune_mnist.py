@@ -32,15 +32,16 @@ from threadpoolctl import threadpool_limits
 
 from ensemble_dwd import EnsembleKernelDWD, mnist_param_grid
 from ensemble_dwd._validation import _reject_complex
+from ensemble_dwd.multiclass import _backing_memmap
 
 # Also support loading this example by its file path, as the example tests do.
 EXAMPLES_DIRECTORY = str(Path(__file__).resolve().parent)
 if EXAMPLES_DIRECTORY not in sys.path:
     sys.path.insert(0, EXAMPLES_DIRECTORY)
 from search_support import (_io_path, _resolved_public_path, CandidateEvaluator,
-                             bare_parameters, data_fingerprint,
+                            bare_parameters, check_feature_order, check_parameter_transport, data_fingerprint,
                             eligible_accuracy, exception_details, new_run_directory,
-                            parameter_snapshot, prefix_grid, record_failure,
+                            normalize_plain_frame, parameter_snapshot, prefix_grid, record_failure,
                             write_failure_json, write_json_atomic)
 from search_support import score_value
 from search_support import label_accuracy_score as accuracy_score, preserve_text_sequence
@@ -361,6 +362,45 @@ def boundary_parameters(parameters, grid, *, regularization='lambd', prefix='ens
             if parameters[name] <= min(grid[name]) or parameters[name] >= max(grid[name])]
 
 
+def _mapped_objects(value):
+    return (isinstance(value, np.ndarray) and value.dtype.hasobject
+            and value.base is not None and _backing_memmap(value) is not None)
+
+
+def _mapped_frame_storage(frame, pd, *, objects_only=False):
+    # The shared-search helper already handles numeric buffers of exact frames.
+    check_numeric = not objects_only and type(frame) is not pd.DataFrame
+    buffers = [*frame._mgr.arrays, *(axis._values for axis in frame.axes if type(axis) is pd.Index)]
+    return any(isinstance(a, np.ndarray) and (check_numeric or a.dtype.hasobject)
+               and a.base is not None and _backing_memmap(a) is not None for a in buffers)
+
+
+def _legacy_cv_input(value, *, objects_only=False):
+    """Prepare inputs whose Python objects must travel by value in process CV."""
+    if _mapped_objects(value):
+        owned = np.array(value, copy=True, order='K', subok=not isinstance(value, np.memmap))
+        owned.flags.writeable = value.flags.writeable
+        return owned
+    pd = sys.modules.get('pandas')
+    if pd is not None and type(value) is pd.Index and _mapped_objects(value._values):
+        return value.copy(deep=True)
+    if (pd is not None and isinstance(value, (pd.DataFrame, pd.Series))
+            and _mapped_frame_storage(value, pd, objects_only=objects_only)):
+        # Keep the original carrier and metadata when detaching mapped storage.
+        owned = value.copy(deep=True)
+        guidance = 'Supply owning arrays for this training pandas object, or use jobs=1.'
+        if type(owned) is not type(value) or owned is value:
+            raise ValueError(guidance)
+        # pandas can share immutable index storage even on a deep frame copy.
+        owned.index = value.index.copy(deep=True)
+        if isinstance(value, pd.DataFrame):
+            owned.columns = value.columns.copy(deep=True)
+        if _mapped_frame_storage(owned, pd, objects_only=objects_only):
+            raise ValueError(guidance)
+        return owned
+    return value
+
+
 def run_search_workflow(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         run_dir, *, jobs=1, error_policy='nan', refine=False,
                         settings=None, verbose=1, selection_review=None, final_native_threads=1):
@@ -378,6 +418,8 @@ def run_search_workflow(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     final_native_threads accepts only 1. jobs controls CV. The final scope sets
     one job and one thread for loaded native pools. The receipt explains any
     unavailable fit timing for nested searches, shared models or conic solvers.
+    Use jobs=1 when a selected frozen estimator needs to share its original
+    class objects with the validation target.
     """
     final_native_threads = validate_timed_native_threads(final_native_threads)
     run_dir = _resolved_public_path(run_dir)
@@ -389,13 +431,25 @@ def run_search_workflow(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         raise ValueError("error_policy must be 'nan' or 'raise'.")
     if selection_review is not None and not callable(selection_review):
         raise TypeError('selection_review must be callable or None.')
+    # Own the axes once, so sklearn uses the same choices checked here even
+    # if the caller supplied a sequence whose iteration can change.
+    axes = [{key: list(choices) for key, choices in mapping.items()}
+            for mapping in ParameterGrid(grid).param_grid]
+    grid = axes[0] if isinstance(grid, dict) else axes
+    check_parameter_transport((pipeline, grid))
     folds = [(np.asarray(train, dtype=np.int64), np.asarray(test, dtype=np.int64))
              for train, test in folds]
     native_preflight = _noncheckpoint_preflight_final_native_threads(final_native_threads, pipeline)
     y_train = preserve_text_sequence(y_train)
     y_test = preserve_text_sequence(y_test)
+    check_feature_order(X_train, X_test)
+    X_train = normalize_plain_frame(X_train, to_workers=jobs > 1)
+    X_test = normalize_plain_frame(X_test)
     identity = {'training': data_fingerprint(X_train, y_train, required=False),
                 'held_out': data_fingerprint(X_test, y_test, required=False)}
+    if jobs > 1:
+        from dwd.model_selection import fit_shared_fold_search
+        cv_X, cv_y = _legacy_cv_input(X_train), _legacy_cv_input(y_train)
     metadata = {
         'schema_version': 1, 'data': identity,
         'final_thread_policy_sha256': final_thread_policy_sha256(),
@@ -423,7 +477,12 @@ def run_search_workflow(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             verbose=verbose,
         )
         start = perf_counter()
-        search.fit(X_train, y_train)
+        if jobs > 1:
+            # The candidate adapter uses ordinary sklearn scoring and selection.
+            # The paired DWD helper prepares mapped numeric data and fold indices.
+            fit_shared_fold_search(search, cv_X, cv_y)
+        else:
+            search.fit(X_train, y_train)
         elapsed = perf_counter() - start
         valid = fully_valid_candidate_mask(search.cv_results_)
         ranked = ranked_valid_indices(search.cv_results_)

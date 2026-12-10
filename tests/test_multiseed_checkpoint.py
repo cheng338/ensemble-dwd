@@ -5,11 +5,14 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import warnings
+import weakref
 from unittest.mock import patch
 
 import numpy as np
 from runtime_test_support import synthetic_runtime
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import ParameterGrid, StratifiedKFold
 from sklearn.pipeline import Pipeline
@@ -19,7 +22,7 @@ EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
 if str(EXAMPLES) not in sys.path:
     sys.path.insert(0, str(EXAMPLES))
 import cv_checkpoint as checkpoint
-from ensemble_dwd import IneligibleSelectionError, IneligibleSubsetError
+from ensemble_dwd import EnsembleKernelDWD, IneligibleSelectionError, IneligibleSubsetError, OvOClassifier
 
 
 class SeededClassifier(ClassifierMixin, BaseEstimator):
@@ -63,6 +66,36 @@ class ReplacingClassifier(ClassifierMixin, BaseEstimator):
         if self.swap:
             self.estimator = SeededClassifier(random_state=self.estimator.random_state)
         return self
+
+
+class ExpiredCriterionFinal:
+    property_reads = 0
+
+    def fit(self, X, y):
+        self.classes_ = np.unique(y)
+        self.n_iter_ = 1
+        self.converged_ = False
+        self.termination_reason_ = 'max_iter'
+        flag = np.array(False)
+        self.objective_tolerance_met_ = weakref.proxy(flag)
+        return self
+
+    def decision_function(self, X):
+        return X[:, 0]
+
+    @property
+    def optimality_met_(self):
+        type(self).property_reads += 1
+        raise AssertionError('optional reporting property was invoked')
+
+
+class EnsembleWithExpiredFinal(EnsembleKernelDWD):
+    def _make_estimator(self, kernel_kws):
+        created = getattr(self, 'created_learners_', 0)
+        self.created_learners_ = created + 1
+        if created < self.M:
+            return super()._make_estimator(kernel_kws)
+        return ExpiredCriterionFinal()
 
 
 class MultiSeedCheckpointTests(unittest.TestCase):
@@ -115,6 +148,88 @@ class MultiSeedCheckpointTests(unittest.TestCase):
                 if seeds is None:
                     self.assertEqual(result.checkpoint_summary_['candidate_sampling_seeds'],
                                      [{'reporting_status': 'unavailable', 'error_type': 'RuntimeError'}] * 2)
+
+    def test_solver_warning_is_one_per_stage_and_survives_replay(self):
+        model = EnsembleKernelDWD(M=1, theta=1., sv_selection_ratio=1.,
+                                  max_iter=1, tol=1e-12, stopping='optimality')
+        pipeline = clone(self.pipeline).set_params(model=model)
+        grid = {'model__gamma': [.1, .2]}
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter('always', ConvergenceWarning)
+            for resume in (False, True):
+                seen.clear()
+                with self.session(estimator=pipeline, cv_seeds=(1, 2), resume=resume) as store:
+                    result = store.search(grid, stage='coarse')
+                notices = [item for item in seen if issubclass(item.category, ConvergenceWarning)]
+                self.assertEqual(len(notices), 1)
+                self.assertIn("Checkpointed CV stage 'coarse'", str(notices[0].message))
+                self.assertEqual(result.checkpoint_summary_['new_folds'], 0 if resume else 8)
+                for candidate in result.checkpoint_summary_['diagnostics']:
+                    for seed in candidate:
+                        for fold in seed:
+                            self.assertEqual(fold['ensemble_solver_outcomes'],
+                                             {'bases': {'cap': 1}, 'finals': {'cap': 1}})
+
+    def test_expired_final_criterion_preserves_fold_scores_and_replay(self):
+        model = EnsembleWithExpiredFinal(M=1, theta=1., sv_selection_ratio=1.,
+                                         gamma=.1, max_iter=1, obj_tol=0., stopping='objective')
+        expected = {'bases': {'cap': 1}, 'finals': {'unknown': 1}}
+        ExpiredCriterionFinal.property_reads = 0
+        for resume in (False, True):
+            with self.subTest(resume=resume), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter('always', ConvergenceWarning)
+                with self.session(estimator=model, cv_seeds=None, seed_parameter=None,
+                                  resume=resume) as store:
+                    result = store.search({}, stage='coarse')
+                notices = [item for item in seen if issubclass(item.category, ConvergenceWarning)]
+                self.assertEqual(len(notices), 1)
+                self.assertIn("Checkpointed CV stage 'coarse'", str(notices[0].message))
+                self.assertIn('2 of 2 base learners', str(notices[0].message))
+                self.assertEqual(result.best_score_, 1.)
+                summary = result.checkpoint_summary_
+                self.assertEqual(summary['new_folds'], 0 if resume else len(self.folds))
+                self.assertEqual(summary['reused_folds'], len(self.folds) if resume else 0)
+                for fold in summary['diagnostics'][0]:
+                    self.assertEqual(fold['ensemble_solver_outcomes'], expected)
+                    self.assertNotIn('optimality_met_', fold['final_estimator'])
+                    self.assertNotIn('objective_tolerance_met_', fold['final_estimator'])
+                self.assertEqual(ExpiredCriterionFinal.property_reads, 0)
+
+                receipts = {p.name: p.read_bytes() for p in
+                            (self.run / 'cv-checkpoints/folds').glob('*.json')}
+                if resume:
+                    self.assertEqual(receipts, original)
+                else:
+                    original = receipts
+                    self.assertEqual(len(receipts), len(self.folds))
+                    for content in receipts.values():
+                        record = json.loads(content)['payload']
+                        self.assertEqual(record['state'], 'complete')
+                        self.assertEqual(record['diagnostics']['ensemble_solver_outcomes'], expected)
+                        size = len(self.folds[record['fold']][1])
+                        self.assertEqual(record['accuracy_counts'], {'correct': size, 'n_validation': size})
+
+    def test_parallel_pair_pipeline_solver_warning_as_error_preserves_completed_folds(self):
+        binary = EnsembleKernelDWD(M=1, theta=1., sv_selection_ratio=1.,
+                                   max_iter=1, stopping='objective', obj_tol=0.)
+        model = OvOClassifier(Pipeline([('scale', StandardScaler()), ('dwd', binary)]), n_jobs=2)
+        y = np.repeat(np.arange(3), 6)
+        X = np.column_stack((np.arange(len(y)), np.arange(len(y)) % 5))
+        folds = list(StratifiedKFold(2).split(X, y))
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', ConvergenceWarning)
+            with self.session(estimator=model, X=X, y=y, folds=folds,
+                              cv_seeds=None, seed_parameter=None) as store:
+                with self.assertRaisesRegex(ConvergenceWarning, 'Checkpointed CV stage'):
+                    store.search({})
+        receipts = list((self.run / 'cv-checkpoints' / 'folds').glob('*.json'))
+        self.assertEqual(len(receipts), len(folds))
+        for path in receipts:
+            record = json.loads(path.read_text())['payload']
+            self.assertEqual(record['state'], 'complete')
+            self.assertEqual(record['diagnostics']['ensemble_solver_outcomes'],
+                             {'bases': {'cap': 3}, 'finals': {'cap': 3}})
+        self.assertFalse(list((self.run / 'failures').glob('*.json')))
 
     def test_validation_normalizes_without_mutating_input(self):
         for values in ([0, np.int64(4)], (0, 4), np.array([0, 4], dtype=np.uint64)):

@@ -30,6 +30,19 @@ See [multiclass use](#multiclass-use) for an example and
 4. Fit a fresh SVC with the same kernel on the selected observations. Its predictions are the
    ensemble's predictions; the base models are used for selection only.
 
+Finite, integer-valued floating-point class IDs can exceed the signed integer
+range. The ensemble and its retained SVCs predict the original IDs.
+Use `model.score(X, y, sample_weight=weights)` to score the ensemble. To score
+an individual SVC on those IDs, use the same label-aware accuracy calculation.
+Scikit-learn's own `SVC.score` can reject these labels during target validation.
+
+```python
+from dwd.labels import label_accuracy_score
+
+learner = model.final_estimator_
+accuracy = label_accuracy_score(y, learner.predict(X), sample_weight=weights)
+```
+
 The signed score implements a ranking around Mao et al.'s condition
 `y * g ≈ 1`. Mao's paper instead uses a squared-loss kernel coefficient fit
 after selection. This package follows Mao's disjoint-subset sampling and

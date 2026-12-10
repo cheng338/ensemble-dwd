@@ -15,56 +15,77 @@ sessions, with common source/library identity and worker pools unchanged.
 """
 from datetime import datetime, timezone
 from copy import deepcopy
-from contextlib import ExitStack
-from collections import Counter
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from collections import Counter, OrderedDict, UserList
+from collections.abc import Mapping
+from dataclasses import dataclass
 import ast
 import csv
 import builtins
 import errno
 from fractions import Fraction
 from functools import wraps
+import gc
 import hashlib
 import importlib
 import importlib.metadata
 import inspect
+from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import platform
 import re
 import stat
 import sys
 import threading
 from time import perf_counter
-from types import CodeType, FunctionType, SimpleNamespace
+from types import CodeType, FunctionType, GetSetDescriptorType, MappingProxyType, MemberDescriptorType, SimpleNamespace
 import uuid
 import warnings
 
 import numpy as np
 from joblib import Parallel, cpu_count, delayed, parallel_config
+from joblib.externals.loky.backend.reduction import get_loky_pickler
 from joblib.parallel import (BACKENDS, LokyBackend, MultiprocessingBackend, SequentialBackend,
                              ThreadingBackend, get_active_backend)
 from sklearn import config_context, get_config
 from sklearn.base import BaseEstimator, clone
+from sklearn.frozen import FrozenEstimator
 from sklearn.model_selection import ParameterGrid
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.svm import NuSVC, SVC
+from sklearn.utils import get_tags
+from sklearn.utils.metadata_routing import MetadataRequest
 from threadpoolctl import ThreadpoolController, threadpool_limits
 
-from search_support import (CandidateEvaluator, array_fingerprint, data_fingerprint,
-                            eligible_accuracy, exception_details, json_safe, preserve_text_sequence,
-                            write_failure_json, write_json_atomic)
+import checkpoint_admission
+import checkpoint_frozen
+import checkpoint_pipeline_cache
+from search_support import (CandidateEvaluator, FeatureMatrix, _FoldArray, array_fingerprint,
+                            checkpoint_input, checkpoint_data_fingerprint as data_fingerprint,
+                            eligible_accuracy, exception_details, json_safe, owned_data_array, preserve_text_sequence,
+                            feature_view, report_json_dumps, report_json_loads, write_failure_json, write_json_atomic)
+from search_support import check_parameter_transport as _check_parameter_transport
 from search_support import (ACCURACY_AGGREGATION, accuracy_fraction, accuracy_evidence,
                             apply_accuracy_evidence, score_ranks, score_value)
+from dwd.diagnostics import compact_solver_diagnostics_v1
 from dwd.label_reporting import training_classes
 from dwd.labels import comparison_labels, prepare_classification_target
+from dwd.runtime import available_worker_cpus, named_kernel_worker_count_v1
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
+from ensemble_dwd.multiclass import _stock_pool_class
+from ensemble_dwd._fit_warnings import defer_fit_warning, stored_stopping_value, warn_for_outcomes
 from ensemble_dwd._validation import _class_mask, _label_value
+from phase_threads import _inline_kernel_dispatch
 from work_reporting import summarize_records
 from evaluation_reporting import (base_stationarity, candidate_stationarity, dwd_stopping_profile,
                                   ensemble_parameter_path, ensemble_sampling_seed, pipeline_terminal,
-                                  summarize_eligibility)
+                                  plain_final_step, summarize_eligibility)
 import mnist_preprocessing
 from mnist_preprocessing import UnitPixelScaler
 import tune_mnist
@@ -94,6 +115,7 @@ _RUNTIME_COMMON_FILE_COUNT = None
 _RUNTIME_ROLE_POLICY = 'execution-role-v3'
 _SELECTION_STATE = None
 _SELECTION_COMPILE_EVIDENCE = ()
+_ACTIVE_ADAPTIVE_GLOBALS = ContextVar('checkpoint_active_adaptive_globals', default=None)
 _EQUIVALENT_POLICY = 'retained-count-v2'
 _SEED_AGGREGATION_POLICY = 'mean-seeds-within-fold-v1'
 _REUSE_METHODS = {
@@ -180,7 +202,7 @@ def _io_path(path):
 
 
 def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return report_json_dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
 def _digest(value):
@@ -198,7 +220,7 @@ def _unique_object(pairs):
 
 def _read_json(path):
     try:
-        return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_unique_object,
+        return report_json_loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_unique_object,
                           parse_constant=lambda value: (_ for _ in ()).throw(CheckpointError('Nonfinite JSON token')))
     except (ValueError, OSError) as error:
         raise CheckpointError('Unreadable checkpoint: ' + str(path)) from error
@@ -460,10 +482,454 @@ def _class_identity(value):
     source = inspect.getsourcefile(cls)
     if not source:
         raise CheckpointError('Estimator class source is unavailable: ' + cls.__qualname__)
-    return {'class': cls.__module__ + '.' + cls.__qualname__, 'source_sha256': _file_hash(source)}
+    return {'class': _text_identity(cls.__module__ + '.' + cls.__qualname__), 'source_sha256': _file_hash(source)}
+
+
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
+_LOCAL_CONFIG_UNSET = object()
+
+
+def _text_identity(value):
+    # JSON readers join a literal pair of surrogate code points into one
+    # supplementary character. Keep these inputs distinct on disk as well.
+    if value.isascii() or _SURROGATE.search(value) is None:
+        return value
+    return ['utf8_surrogatepass', value.encode('utf-8', 'surrogatepass').hex()]
+
+
+def check_parameter_transport(value):
+    _check_parameter_transport(value, error_type=CheckpointError)
+    # sklearn deep-copies ordinary RNG parameters, including those nested in
+    # estimators supplied by a grid. Check the input before the first clone
+    # can erase its spawning seed. Frozen wrappers have their own transport.
+    pending, seen = [value], set()
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if type(item) in (np.random.Generator, np.random.RandomState):
+            # scipy.integrate.qmc_quad can spawn from a bit-generator-seeded
+            # RandomState. Compare the supplied seed before NumPy 1.26's clone
+            # replaces it. Integer-seeded legacy RandomState has no such seed.
+            supplied_seed = (type(item) is np.random.RandomState
+                             and checkpoint_frozen._seed_sequence(item._bit_generator) is not None)
+            expected = _rng_identity(item, supplied_seed=supplied_seed)
+            copied = deepcopy(item)
+            if (copied is item or type(copied) is not type(item)
+                    or _rng_identity(copied, supplied_seed=supplied_seed) != expected):
+                raise CheckpointError('Cloning changes the state of this NumPy RNG, including its '
+                                      'spawning seed. Supply a reproducibly cloned parameter.')
+        elif isinstance(item, BaseEstimator) and not isinstance(item, FrozenEstimator):
+            pending.extend(item.get_params(deep=False).values())
+        elif type(item) is dict:
+            pending.extend(item.values())
+        elif type(item) in (list, tuple):
+            pending.extend(item)
+
+
+# NumPy 1.26 gives even an integer-seeded legacy RandomState an unrelated
+# private SeedSequence when sklearn clones it. Its complete public draw state
+# (including the cached Gaussian) remains available through get_state.
+_RANDOM_STATE_CLONES_KEEP_SEED = checkpoint_frozen._seed_sequence(
+    deepcopy(np.random.RandomState(0))._bit_generator) is None
+
+
+def _rng_identity(rng, *, supplied_seed=False):
+    legacy = type(rng) is np.random.RandomState
+    bit = rng._bit_generator if legacy else rng.bit_generator
+    if type(bit) not in checkpoint_frozen._BIT_GENERATORS:
+        raise CheckpointError('Unsupported random bit-generator identity')
+    state = rng.get_state(legacy=False) if legacy else bit.state
+    identity = [type(rng).__name__, type(bit).__name__, _stable(state)]
+    if not legacy or supplied_seed or _RANDOM_STATE_CLONES_KEEP_SEED:
+        seed = checkpoint_frozen._seed_sequence(bit)
+        try:
+            identity.append(None if seed is None else checkpoint_frozen.seed_identity(seed))
+        except checkpoint_frozen.FrozenCheckpointError as exc:
+            raise CheckpointError(str(exc)) from exc
+    return identity
+
+
+# These stock fits use ordinary RandomState draws. The DWD solvers initialize
+# from normal(), the ensembles copy get_state() before permutation, and the
+# sklearn fits use check_random_state for their solver or tree seeds.
+_LEGACY_RNG_CONSUMERS = {
+    'GenDWD': 'dwd.gen_dwd', 'GenDWDCV': 'dwd.gen_dwd',
+    'KernGDWD': 'dwd.gen_kern_dwd', 'KernGDWDCV': 'dwd.gen_kern_dwd',
+    'EnsembleKernelDWD': 'ensemble_dwd', 'EnsembleKernelSVM': 'ensemble_dwd',
+    'LogisticRegression': 'sklearn.linear_model', 'DecisionTreeClassifier': 'sklearn.tree',
+    'SVC': 'sklearn.svm', 'LinearSVC': 'sklearn.svm',
+}
+
+
+def _stock_legacy_rng_consumer(cls):
+    module = sys.modules.get(_LEGACY_RNG_CONSUMERS.get(cls.__name__))
+    return module is not None and vars(module).get(cls.__name__) is cls
+
+
+def _restore_seedless_inputs(source, owned):
+    """Keep native draw state and absent seeds in clones used as another search's input."""
+    cls = type(source)
+    if source is owned or type(owned) is not cls or isinstance(source, FrozenEstimator):
+        return owned
+    if cls is np.random.RandomState:
+        if (checkpoint_frozen._seed_sequence(source._bit_generator) is None
+                and checkpoint_frozen._seed_sequence(owned._bit_generator) is not None
+                and _rng_identity(source) == _rng_identity(owned)):
+            return checkpoint_frozen.owned_candidate_parameters(source)
+        return owned
+    estimator = isinstance(source, BaseEstimator)
+    if estimator:
+        before, after = source.get_params(deep=False), owned.get_params(deep=False)
+    elif cls is dict:
+        before, after = source, owned
+    elif cls in (list, tuple):
+        before, after = dict(enumerate(source)), dict(enumerate(owned))
+    else:
+        return owned
+
+    changes = {}
+    for name, value in after.items():
+        if name in before:
+            fixed = _restore_seedless_inputs(before[name], value)
+            if fixed is not value:
+                changes[name] = fixed
+    if not changes:
+        return owned
+    if estimator:
+        # Rebuild only the affected constructor paths, keeping the actual
+        # sklearn clone's other state and never running a custom setter.
+        state = object.__getstate__(owned)
+        if type(state) is not dict or any(name not in state or state[name] is not after[name] for name in changes):
+            raise CheckpointError('Unsupported estimator layout around a seedless RandomState')
+        restored = object.__new__(cls)
+        vars(restored).update(state, **changes)
+        return restored
+    if cls is dict:
+        return owned | changes
+    return cls(changes.get(i, value) for i, value in enumerate(owned))
+
+
+def _clone_checkpoint_template(template):
+    model = clone(template)
+    return model if _RANDOM_STATE_CLONES_KEEP_SEED else _restore_seedless_inputs(template, model)
+
+
+def _check_legacy_rng_fit(model):
+    """Admit legacy draws only along verified fit paths on lossy NumPy builds."""
+    if _RANDOM_STATE_CLONES_KEEP_SEED:
+        return
+    pending, seen = [(model, True)], set()
+    while pending:
+        item, delegated = pending.pop()
+        if (id(item), delegated) in seen:
+            continue
+        seen.add((id(item), delegated))
+        cls = type(item)
+        if cls is np.random.RandomState:
+            raise CheckpointError('This NumPy build gives a cloned legacy RandomState an unrelated spawning '
+                                  'seed. Checkpointed fits require a verified RandomState consumer on this '
+                                  'build. Pass an integer seed when the estimator supports it.')
+        if isinstance(item, FrozenEstimator):
+            continue  # Its fitted snapshot already preserves its actual RNG.
+        if isinstance(item, BaseEstimator):
+            stock = delegated and _stock_legacy_rng_consumer(cls)
+            for name, child in item.get_params(deep=False).items():
+                if stock and name == 'random_state' and type(child) is np.random.RandomState:
+                    continue
+                forwards = (cls is Pipeline and name == 'steps' or cls is OvOClassifier and name == 'estimator')
+                pending.append((child, delegated and forwards))
+        elif cls in (list, tuple, dict):
+            children = item.values() if cls is dict else item
+            pending.extend((child, delegated) for child in children)
+
+
+def _snapshot_inputs(value):
+    try:
+        return checkpoint_frozen.snapshot_inputs(value)
+    except checkpoint_frozen.FrozenCheckpointError as exc:
+        raise CheckpointError(str(exc)) from exc
+
+
+def _frozen_alias_identity(value):
+    return sorted(sorted(_digest(_stable(path)) for path in group)
+                  for group in checkpoint_frozen.frozen_alias_paths(value))
+
+
+_check_pipeline_cache = checkpoint_pipeline_cache.check
+
+
+@dataclass
+class _FrozenFold:
+    # Fold fitting must see the same configured candidate the coordinator keyed.
+    model: BaseEstimator
+    parameters: dict
+    binds_frozen_parameters: bool = True
+
+    def frozen_parameter_identity(self):
+        return _stable(self.parameters) if self.binds_frozen_parameters else None
+
+    def checked_parameters(self, identity, task, fold):
+        observed = _fold_task(identity, _stable(self.model), fold, self.frozen_parameter_identity())
+        if observed != task:
+            raise CheckpointError('The configured frozen candidate changed before fold execution. '
+                                  'Use jobs=1 if a process reducer changes the model.')
+        return self.parameters
+
+
+class _WorkerParameters:
+    """Send plain constructor arrays through loky without changing their storage or dtype."""
+
+    def __init__(self, source, leaves):
+        self.source = source
+        self.leaves = leaves
+
+    def __reduce__(self):
+        # Keep the active loky pickler for the actual estimator and its
+        # reducers. Persistent IDs preserve references to the same leaf.
+        stream = BytesIO()
+        pickler = get_loky_pickler()(stream, protocol=5)
+        indices = {id(item): i for i, item in enumerate(self.leaves)}
+        pickler.persistent_id = lambda item: indices.get(id(item))
+        pickler.dump(self.source)
+        owners, arrays = {}, []
+        for item in self.leaves:
+            array = np.asarray(item)
+            owner = array if array.base is None else array.base
+            if id(owner) not in owners:
+                owners[id(owner)] = len(owners), _FoldArray(owner), owner.flags.writeable
+            index = owners[id(owner)][0]
+            view = None
+            if array is not owner:
+                offset = array.ctypes.data - owner.ctypes.data
+                dtype = array.dtype
+                # Flexible width and temporal units live in dtype.str. Numeric
+                # aliases sharing that string still have distinct type chars.
+                code = dtype.str if dtype.kind in 'SUmM' else dtype.char
+                view = ((code, dtype.byteorder, dtype.isbuiltin), array.shape, array.strides, offset,
+                        array.flags.writeable)
+            arrays.append((index, view, type(item) is not np.ndarray))
+        return _restore_worker_parameters, (stream.getvalue(), list(owners.values()), arrays)
+
+
+def _restore_worker_parameters(payload, owners, arrays):
+    # Joblib can memmap the wire bytes. An originally owning array must
+    # still own its storage, and overlapping views must share that owner.
+    buffers = []
+    for _, wire, _ in owners:
+        source = wire.as_input()
+        buffer = np.ndarray(source.shape, dtype=source.dtype, strides=source.strides)
+        buffer.ravel(order='K').view(np.uint8)[:] = wire.storage
+        buffers.append(buffer)
+    leaves = []
+    for index, view, scalar in arrays:
+        array = buffers[index]
+        if view is not None:
+            (code, order, builtin), shape, strides, offset, writable = view
+            dtype = np.dtype(code)
+            if dtype.byteorder != order or dtype.isbuiltin != builtin:
+                dtype = dtype.newbyteorder(order)
+            array = np.ndarray(shape, dtype=dtype, buffer=array, offset=offset, strides=strides)
+            array.setflags(write=writable)
+        leaves.append(array[()] if scalar else array)
+    # NumPy permits a pre-existing writable view of a subsequently locked owner.
+    for index, _, writable in owners:
+        buffers[index].setflags(write=writable)
+    reader = pickle.Unpickler(BytesIO(payload))
+    reader.persistent_load = leaves.__getitem__
+    return reader.load()
+
+
+def _worker_parameters(source):
+    pending, seen, leaves = [source], set(), []
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        cls = type(item)
+        if cls is _FrozenFold:
+            pending.extend((item.model, item.parameters))
+        elif isinstance(item, BaseEstimator) and not isinstance(item, FrozenEstimator):
+            pending.extend(item.get_params(deep=False).values())
+        elif cls in (np.random.Generator, np.random.RandomState):
+            # NumPy's native reducer includes the actual SeedSequence pool and
+            # mutable entropy. Let loky preserve their owning storage and aliases.
+            pending.extend(member for member in checkpoint_frozen.fitted_members(item)
+                           if type(member) is np.ndarray)
+        elif cls is dict:
+            pending.extend(item.values())
+        elif cls in (list, tuple):
+            pending.extend(item)
+        elif cls is np.ndarray or (isinstance(item, np.generic) and cls is item.dtype.type):
+            array = np.asarray(item)
+            owner = array if array.base is None else array.base
+            kinds = 'biufcSUmM' if cls is np.ndarray else 'biufc'
+            if (type(owner) is np.ndarray and owner.flags.owndata and owner.dtype.kind in 'biufcSUmM'
+                    and owner.dtype.metadata is None and (owner.flags.c_contiguous or owner.flags.f_contiguous)
+                    and array.dtype.kind in kinds and array.dtype.metadata is None and array.flags.aligned):
+                leaves.append(item)
+    return _WorkerParameters(source, leaves) if leaves else source
+
+
+def _received_parameters(value):
+    # A joblib fallback can run a task in the caller without serialization.
+    return value.source if isinstance(value, _WorkerParameters) else value
+
+
+def _frozen_receipt_parameters(model, parameters):
+    """Record the fitted value when a parameter replaces a frozen model's child."""
+    child_keys = [key for key, value in parameters.items()
+                  if key.rsplit('__', 1)[-1] == 'estimator' and isinstance(value, BaseEstimator)]
+    if not child_keys:
+        return parameters
+    tree = model.get_params(deep=True)
+    result = parameters.copy()
+    for key in child_keys:
+        prefix, separator, _ = key.rpartition('__')
+        owner = tree.get(prefix) if separator else model
+        if isinstance(owner, FrozenEstimator):
+            result[key] = owner
+    return result
+
+
+def _frozen_submission(candidate, owned):
+    # Nested setters can change supplied estimators. Keep a separate receipt
+    # for the inputs selected by this candidate, including bare fitted children.
+    try:
+        checkpoint_frozen.check_fitted_aliases([candidate])
+        receipt = _frozen_receipt_parameters(candidate, owned)
+        receipt = checkpoint_frozen.owned_candidate_parameters(receipt)
+    except checkpoint_frozen.FrozenCheckpointError as exc:
+        raise CheckpointError(str(exc)) from exc
+    return _FrozenFold(candidate, receipt)
+
+
+def _frozen_candidate_sha256(configured, submitted, *, identities=None):
+    """Identify a configured frozen predictor and the submitted settings bound to it."""
+    if not isinstance(submitted, _FrozenFold) or not submitted.binds_frozen_parameters:
+        return None
+    if identities is None:
+        identities = [_stable(configured), submitted.frozen_parameter_identity()]
+    return _digest(identities)
+
+
+@contextmanager
+def _setter_parameters(parameters, owned, frozen_template, isolate_search):
+    ordinary = owned is parameters and not frozen_template
+    if ordinary and not isolate_search and not checkpoint_frozen.supplies_estimator(parameters):
+        yield parameters
+        return
+    try:
+        with checkpoint_frozen.owned_candidate_setters(owned, originals=parameters, ordinary=ordinary) as setters:
+            yield setters
+    except checkpoint_frozen.FrozenCheckpointError as exc:
+        raise CheckpointError(str(exc)) from exc
+
+
+def _apply_candidate_parameters(candidate, parameters, *, frozen):
+    try:
+        if frozen:
+            checkpoint_frozen.check_setter_routes(candidate, {k: [v] for k, v in parameters.items()})
+        configured = candidate.set_params(**parameters)
+        checkpoint_frozen.check_bound_wrappers(configured)
+        if frozen:
+            checkpoint_frozen.qualify_frozen_clones(configured)
+    except checkpoint_frozen.FrozenCheckpointError as exc:
+        raise CheckpointError(str(exc)) from exc
+    return configured
+
+
+def _configured_candidate(estimator, parameters, frozen_template, *, owned=None, isolate_search=False):
+    if owned is None:
+        owned = _snapshot_inputs(parameters)
+    with checkpoint_frozen.candidate_clones():
+        candidate = clone(estimator)
+        with _setter_parameters(parameters, owned, frozen_template, isolate_search) as setters:
+            configured = _apply_candidate_parameters(candidate, setters, frozen=frozen_template or owned is not parameters)
+            if setters is parameters:
+                return configured, parameters
+    if owned is parameters and not frozen_template:
+        # The grid supplied trainable objects. They must remain private even in
+        # an earlier, ordinary-only stage. Keep the ordinary task key and the
+        # submitted settings as observed after sklearn applied its nested setters.
+        return configured, _FrozenFold(configured, setters, binds_frozen_parameters=False)
+    return configured, _frozen_submission(configured, owned)
+
+
+def _checkpoint_candidates(candidate_grid):
+    candidates = list(ParameterGrid(candidate_grid))
+    if not candidates:
+        raise ValueError('At least one candidate is required')
+    check_parameter_transport(candidates)
+    return candidates
+
+
+class _FrozenReferences(dict):
+    has_nested_search = False
+    score_settings = None
 
 
 def _stable(value):
+    """Encode scientific values and the sharing a clone can preserve in this graph."""
+    wrappers = _FrozenReferences()
+    encoded = _stable_value(value, wrappers, {})
+    if (isinstance(value, BaseEstimator)
+            and (wrappers.score_settings is not None or wrappers and wrappers.has_nested_search)):
+        # Admission resolves nested grid overrides as well as template settings.
+        # Record their live selection rules at the coordinator, worker and final
+        # model boundaries, wherever the configured estimator is identified.
+        scores = wrappers.score_settings.resolve() if wrappers.score_settings is not None else {}
+        if wrappers and wrappers.has_nested_search:
+            scores.update(checkpoint_admission.check_frozen_policy(value) or {})
+        if scores:
+            encoded[1]['named_scores'] = scores
+    return encoded
+
+
+def _retained_reference(value, members, *, array_parameter=False):
+    """Number live mutable objects by first visit in this ordered parameter traversal."""
+    key = id(value)
+    if key in members:
+        _, index, was_array_parameter = members[key]
+        if array_parameter or was_array_parameter:
+            raise CheckpointError('Custom estimator clones require independently owned array parameters. '
+                                  'A retained view or shared array can change the fitted result.')
+        return index
+    # Keep a strong reference during traversal. Only the local ordinal can
+    # enter the descriptor, including for children of two different RNGs.
+    members[key] = value, len(members), array_parameter
+    return None
+
+
+def _retained_field_layout(estimator, parameters):
+    """Bind every retained instance field to a declared parameter or sklearn setting."""
+    fields = [(None, name, value) for name, value in vars(estimator).items()]
+    for position, cls in enumerate(type(estimator).__mro__):
+        if '__slots__' in vars(cls):
+            for name, descriptor in vars(cls).items():
+                if type(descriptor) is MemberDescriptorType:
+                    try:
+                        fields.append((position, name, descriptor.__get__(estimator, cls)))
+                    except AttributeError:
+                        pass  # An unassigned slot holds no fitted state.
+    for _, name, field in fields:
+        if (name in ('_sklearn_output_config', '_metadata_request', '_skl_callbacks')
+                and field is getattr(estimator, name, _LOCAL_CONFIG_UNSET)):
+            continue  # Their public sklearn semantics are checked separately.
+        parameter_name = name if name in parameters else name.removeprefix('_')
+        if parameter_name not in parameters or field is not parameters[parameter_name]:
+            raise CheckpointError(
+                'A custom clone retains estimator state outside its declared parameters. '
+                'Expose trainable state as a constructor parameter. Use ordinary '
+                'cross-validation when custom code must retain a pretrained predictor.')
+    # An optional private field can select a calibration even when its value
+    # equals a declared parameter. Slots and dictionary entries are distinct.
+    return [[position, _text_identity(name)] for position, name, _ in fields]
+
+
+def _stable_value(value, frozen_wrappers, retained_members, custom_clone=False):
     """Encode values and types without changing their numerical semantics.
 
     Every node is tagged, including ordinary containers, so user parameters
@@ -471,9 +937,15 @@ def _stable(value):
     subclasses are rejected rather than identified only by their base value.
     """
     cls = type(value)
+    if custom_clone and cls in (dict, list):
+        prior = _retained_reference(value, retained_members)
+        if prior is not None:
+            return ['shared_clone_parameter', prior]
     if value is None:
         return ['none']
-    if cls in (str, bool, int):
+    if cls is str:
+        return ['str', _text_identity(value)]
+    if cls in (bool, int):
         return [cls.__name__, value]
     if cls is float:
         if not math.isfinite(value):
@@ -491,39 +963,117 @@ def _stable(value):
         elif isinstance(value, np.bool_):
             scalar = bool(value)
         elif isinstance(value, np.str_):
-            scalar = str(value)
+            scalar = _text_identity(str.__str__(value))
         else:
             raise CheckpointError('Unsupported NumPy scalar parameter identity: ' + cls.__qualname__)
         return ['numpy_scalar', cls.__module__ + '.' + cls.__qualname__, value.dtype.str, scalar]
     if cls is type(Path()):
-        return ['path', cls.__module__ + '.' + cls.__qualname__, str(value)]
+        return ['path', cls.__module__ + '.' + cls.__qualname__, _text_identity(str(value))]
     if cls is np.ndarray:
         if (value.dtype.hasobject or value.dtype.fields is not None
                 or value.dtype.subdtype is not None or value.dtype.metadata is not None):
             raise CheckpointError('Object, structured and metadata dtypes lack a supported parameter identity')
+        if custom_clone:
+            # A custom sklearn clone can retain both the unseen portion of a
+            # view's backing store and aliases between equal-valued parameters.
+            if not value.flags.owndata:
+                raise CheckpointError('Custom estimator clones require independently owned array parameters. '
+                                      'A retained view or shared array can change the fitted result.')
+            _retained_reference(value, retained_members, array_parameter=True)
         return ['array', value.dtype.type.__module__ + '.' + value.dtype.type.__qualname__,
                 array_fingerprint(value), list(value.strides),
-                [bool(value.flags[name]) for name in ('C_CONTIGUOUS', 'F_CONTIGUOUS', 'WRITEABLE', 'ALIGNED')]]
-    if cls is np.random.RandomState:
-        return ['RandomState', _stable(value.get_state())]
-    if cls is np.random.Generator:
-        bit_cls = type(value.bit_generator)
-        if bit_cls is not getattr(np.random, bit_cls.__name__, None):
-            raise CheckpointError('Unsupported random bit-generator identity')
-        return ['Generator', bit_cls.__module__ + '.' + bit_cls.__qualname__,
-                _stable(value.bit_generator.state)]
+                [bool(value.flags[name]) for name in ('C_CONTIGUOUS', 'F_CONTIGUOUS', 'WRITEABLE', 'ALIGNED', 'OWNDATA')]]
+    if cls in (np.random.Generator, np.random.RandomState):
+        identity = _rng_identity(value)
+        if custom_clone:
+            # One stream used twice draws successive features. Two wrappers
+            # can also share their bit generator or their spawning sequence.
+            links = []
+            for index, member in enumerate(checkpoint_frozen.fitted_members(value)):
+                if type(member) is range:
+                    continue  # Immutable SeedSequence entropy.
+                if type(member) is np.ndarray and not member.flags.owndata:
+                    raise CheckpointError('Custom estimator clones require independently owned RNG array storage.')
+                prior = _retained_reference(member, retained_members)
+                if prior is not None:
+                    links.append([index, prior])
+            if links:
+                identity.append(['shared_clone_state', links])
+        return identity
     if isinstance(value, BaseEstimator):
+        if isinstance(value, FrozenEstimator):
+            try:
+                state = checkpoint_frozen.frozen_identity(value)
+            except checkpoint_frozen.FrozenCheckpointError as exc:
+                raise CheckpointError(str(exc)) from exc
+            # An estimator can run its own grid search and update a shared
+            # frozen step during fit. Record which previous wrapper this is.
+            if value in frozen_wrappers:
+                return ['shared_frozen_estimator', frozen_wrappers[value], state]
+            frozen_wrappers[value] = len(frozen_wrappers)
+            return state
+        retains = custom_clone or checkpoint_frozen._custom_clone(value)
+        if retains:
+            # A child can return itself even when its parent uses sklearn's
+            # ordinary clone. Number the configured estimator as well as its inputs.
+            prior = _retained_reference(value, retained_members)
+            if prior is not None:
+                return ['shared_clone_parameter', prior]
         parameters = value.get_params(deep=False)
         if parameters.get('random_state', 0) is None:
             raise CheckpointError('Checkpointed estimators require an explicit random_state; None cannot safely resume stochastic work')
-        return ['estimator', _class_identity(value), _stable(parameters)]
+        descriptor = _class_identity(value)
+        if cls in checkpoint_admission._SEARCH:
+            frozen_wrappers.has_nested_search = True
+        if 'scoring' in parameters or 'param_grid' in parameters or 'param_distributions' in parameters:
+            if frozen_wrappers.score_settings is None:
+                frozen_wrappers.score_settings = checkpoint_admission.ScoreSettings()
+            frozen_wrappers.score_settings.observe(cls, parameters)
+        # sklearn.clone preserves local set_output settings outside get_params.
+        # They can change which named features reach the next pipeline step.
+        output_config = getattr(value, '_sklearn_output_config', _LOCAL_CONFIG_UNSET)
+        if output_config is not _LOCAL_CONFIG_UNSET:
+            descriptor['sklearn_output_config'] = _stable_value(output_config, frozen_wrappers, retained_members, retains)
+        # set_*_request stores the consumer's per-method decisions outside its
+        # constructor. Routers build their child routes from the estimators
+        # below, so encode each explicit request once at its owning estimator.
+        request = getattr(value, '_metadata_request', _LOCAL_CONFIG_UNSET)
+        if request is not _LOCAL_CONFIG_UNSET:
+            if type(request) is not MetadataRequest:
+                raise CheckpointError('Unsupported estimator metadata request for checkpoint identity')
+            prior = _retained_reference(request, retained_members) if retains else None
+            if prior is None:
+                # sklearn builds the outer mapping on demand. Its per-method
+                # request dictionaries can be shared by a custom clone.
+                descriptor['sklearn_metadata_request'] = _stable_mapping(
+                    request._serialize(), frozen_wrappers, retained_members, retains)
+            else:
+                descriptor['sklearn_metadata_request'] = ['shared_clone_parameter', prior]
+        # sklearn shares callback instances across clones. Their mutable state
+        # and fit hooks cannot be identified by the constructor parameters.
+        if getattr(value, '_skl_callbacks', ()):
+            raise CheckpointError('Checkpointed estimators with active fit callbacks are unsupported')
+        if retains and hasattr(value, '_skl_callbacks'):
+            descriptor['sklearn_callbacks'] = _stable_value(value._skl_callbacks, frozen_wrappers, retained_members, True)
+        if type(parameters) is not dict:
+            raise CheckpointError('An estimator must return a plain constructor parameter dictionary')
+        if retains:
+            descriptor['retained_fields'] = _retained_field_layout(value, parameters)
+        # get_params builds a projection; its values are the declared inputs.
+        # Number those inputs, never the temporary dictionary returned here.
+        return ['estimator', descriptor, _stable_mapping(parameters, frozen_wrappers, retained_members, retains)]
     if cls is dict:
-        if any(type(key) is not str for key in value):
-            raise CheckpointError('Parameter dictionaries require string keys')
-        return ['dict', [[key, _stable(item)] for key, item in value.items()]]
+        return _stable_mapping(value, frozen_wrappers, retained_members, custom_clone)
     if cls in (tuple, list):
-        return [cls.__name__, [_stable(item) for item in value]]
+        return [cls.__name__, [_stable_value(item, frozen_wrappers, retained_members, custom_clone) for item in value]]
     raise CheckpointError('Unsupported reusable parameter identity: ' + type(value).__qualname__)
+
+
+def _stable_mapping(value, frozen_wrappers, retained_members, custom_clone):
+    if any(type(key) is not str for key in value):
+        raise CheckpointError('Parameter dictionaries require string keys')
+    return ['dict', [[_text_identity(key), _stable_value(item, frozen_wrappers, retained_members, custom_clone)]
+                     for key, item in value.items()]]
 
 
 def _runtime_package_names(modules=None):
@@ -678,7 +1228,7 @@ def _selection_aggregation_literal(tree):
     return declaration.value.value
 
 def _initialize_selection_state():
-    """Compare fourteen loaded example functions with compiled, unexecuted source.
+    """Compare the loaded selection functions with compiled, unexecuted source.
 
     This is a bounded consistency check, not an interpreter security boundary.
     Library internals, hostile changes to this guard and concurrent mutation
@@ -690,7 +1240,7 @@ def _initialize_selection_state():
     sources = {}
     for module, name in modules:
         path = directory / (name + '.py')
-        if (sys.modules.get(name) is not module
+        if (sys.modules.get(name) is not module or type(module.__name__) is not str or module.__name__ != name
                 or Path(module.__file__).resolve() != path):
             _selection_failure()
         digest = _file_hash(path)
@@ -705,11 +1255,23 @@ def _initialize_selection_state():
         (_selection_support, 'accuracy_evidence', accuracy_evidence),
         (_selection_support, 'accuracy_fraction', accuracy_fraction),
         (_selection_support, '_fraction_record', _selection_support._fraction_record),
+        (_selection_support, '_score_integer', _selection_support._score_integer),
+        (_selection_support, '_score_operand', _selection_support._score_operand),
+        (_selection_support, '_score_ratio', _selection_support._score_ratio),
+        (_selection_support, '_score_field_matches', _selection_support._score_field_matches),
+        (_selection_support, '_score_key', _selection_support._score_key),
+        (_selection_support, '_standard_score_keys', _selection_support._standard_score_keys),
+        (_selection_support, '_score_mapping', _selection_support._score_mapping),
+        (_selection_support, '_fold_equal', _selection_support._fold_equal),
+        (_selection_support, '_native_fold_list', _selection_support._native_fold_list),
+        (_selection_support, '_plain_score_evidence', _selection_support._plain_score_evidence),
+        (_selection_support, '_evidence_equal', _selection_support._evidence_equal),
         (_selection_support, 'exact_accuracy_available', _selection_support.exact_accuracy_available),
         (_selection_support, 'score_token', _selection_support.score_token),
         (_selection_support, 'token_value', _selection_support.token_value),
         (_selection_support, 'comparable_tokens', _selection_support.comparable_tokens),
         (_selection_support, 'equal_score_tokens', _selection_support.equal_score_tokens),
+        (_selection_support, 'score_within_tolerance', _selection_support.score_within_tolerance),
         (_selection_support, 'score_nonimproving', _selection_support.score_nonimproving),
         (_selection_support, 'apply_accuracy_evidence', apply_accuracy_evidence),
         (_selection_support, 'score_ranks', score_ranks),
@@ -778,27 +1340,32 @@ def _initialize_selection_state():
         (tune_mnist.__dict__, 'np', np), (tune_mnist.__dict__, 're', re),
         (tune_mnist.__dict__, 'score_value', by_name['score_value']),
         (_selection_support.__dict__, 'np', np),
+        # A local comparison class reads its module name and the class builder implicitly.
+        (_selection_support.__dict__, '__name__', _selection_support.__name__),
+        (by_name['_evidence_equal'].__builtins__, '__build_class__', builtins.__build_class__),
         (_selection_support.__dict__, 'Fraction', Fraction),
+        (_selection_support.__dict__, 'getattr_static', inspect.getattr_static),
+        (_selection_support.__dict__, 'get_referents', gc.get_referents),
+        (_selection_support.__dict__, 'Counter', Counter),
+        (_selection_support.__dict__, 'OrderedDict', OrderedDict),
+        (_selection_support.__dict__, 'Mapping', Mapping),
+        (_selection_support.__dict__, 'MappingProxyType', MappingProxyType),
+        (_selection_support.__dict__, 'UserList', UserList),
         (_selection_support.__dict__, 'ACCURACY_AGGREGATION', _selection_support.ACCURACY_AGGREGATION),
         (globals(), 'ACCURACY_AGGREGATION', ACCURACY_AGGREGATION),
     ]
-    for name in ('fully_valid_candidate_mask', 'ranked_valid_indices'):
-        bindings.append((tune_mnist.__dict__, name, by_name[name]))
-        bindings.append((globals(), name, by_name[name]))
-    for name in ('score_value', 'accuracy_evidence', 'accuracy_fraction',
-                 '_fraction_record', 'exact_accuracy_available', 'score_token',
-                 'token_value', 'comparable_tokens', 'equal_score_tokens',
-                 'score_nonimproving', 'apply_accuracy_evidence', 'score_ranks'):
-        bindings.append((_selection_support.__dict__, name, by_name[name]))
-    for name in ('score_value', 'accuracy_evidence', 'accuracy_fraction',
-                 'apply_accuracy_evidence', 'score_ranks'):
+    for module, name, function, _ in states:
+        bindings.append((module.__dict__, name, function))
+    for name in ('fully_valid_candidate_mask', 'ranked_valid_indices', 'score_value',
+                 'accuracy_evidence', 'accuracy_fraction', 'apply_accuracy_evidence', 'score_ranks'):
         bindings.append((globals(), name, by_name[name]))
     # A global shadow of a builtin also changes these functions' semantics.
-    # The fixed names below are the builtins used by the fourteen source functions.
+    # The fixed names below are the builtins used by the guarded source functions.
     builtin_names = {
         'tune_mnist': ('sorted', 'int', 'list', 'range', 'len', 'float', 'ValueError'),
-        'search_support': ('isinstance', 'dict', 'set', 'ValueError', 'type', 'int',
-                           'len', 'any', 'sum', 'enumerate', 'float', 'range'),
+        'search_support': ('isinstance', 'issubclass', 'dict', 'set', 'ValueError', 'type',
+                           'int', 'bool', 'list', 'len', 'any', 'sum', 'enumerate',
+                           'float', 'range', 'object', 'all', 'str', 'id', 'max', 'hash'),
     }
     missing_globals = []
     for module, name, function, _ in states:
@@ -813,6 +1380,16 @@ def _initialize_selection_state():
         (np, 'nan', np.nan), (np, 'isfinite', np.isfinite),
         (np, 'flatnonzero', np.flatnonzero), (np, 'asarray', np.asarray),
         (np, 'std', np.std), (np, 'int32', np.int32),
+        (np, 'integer', np.integer), (np, 'inexact', np.inexact), (np, 'ndarray', np.ndarray),
+        (np, 'memmap', np.memmap), (np.ndarray, 'view', np.ndarray.view),
+        (np.ndarray, '__eq__', np.ndarray.__eq__),
+        (np.ndarray, '__array_ufunc__', np.ndarray.__array_ufunc__),
+        (np.ndarray, '__array_wrap__', np.ndarray.__array_wrap__),
+        (np, 'generic', np.generic), (np.generic, 'dtype', np.generic.dtype),
+        (np.ma, 'MaskedArray', np.ma.MaskedArray),
+        (np, 'str_', np.str_), (Mapping, '__eq__', Mapping.__eq__),
+        (Counter, '__eq__', Counter.__eq__), (Counter, '__ne__', Counter.__ne__),
+        (OrderedDict, '__eq__', OrderedDict.__eq__), (OrderedDict, '__ne__', OrderedDict.__ne__),
         (re, 'fullmatch', re.fullmatch),
     )
     unique_bindings, binding_keys = [], set()
@@ -829,10 +1406,12 @@ def _initialize_selection_state():
         ('adaptive_search', (('fully_valid_candidate_mask', by_name['fully_valid_candidate_mask']),
                              ('ranked_valid_indices', by_name['ranked_valid_indices']),
                              ('score_value', by_name['score_value']),
+                             ('exact_accuracy_available', by_name['exact_accuracy_available']),
                              ('score_token', by_name['score_token']),
                              ('token_value', by_name['token_value']),
                              ('comparable_tokens', by_name['comparable_tokens']),
                              ('equal_score_tokens', by_name['equal_score_tokens']),
+                             ('score_within_tolerance', by_name['score_within_tolerance']),
                              ('score_nonimproving', by_name['score_nonimproving']))),
         ('ratio_refinement', (('score_token', by_name['score_token']),
                               ('comparable_tokens', by_name['comparable_tokens']))),
@@ -842,6 +1421,18 @@ def _initialize_selection_state():
     )
     _SELECTION_COMPILE_EVIDENCE = tuple(evidence)
     return tuple(states), tuple(unique_bindings), attributes, tuple(unique_missing.values()), consumers
+
+
+@contextmanager
+def _adaptive_selection_scope(namespace):
+    """Bind the executing controller for the lifetime of this adaptive search."""
+    token = _ACTIVE_ADAPTIVE_GLOBALS.set(namespace)
+    try:
+        if namespace is not None:
+            check_selection_state()
+        yield
+    finally:
+        _ACTIVE_ADAPTIVE_GLOBALS.reset(token)
 
 
 def check_selection_state():
@@ -868,8 +1459,16 @@ def check_selection_state():
     # Consumers may load after cv_checkpoint. Do not import them here: adaptive
     # and optional workflows import this module themselves. Ratio/confirmation
     # lazy selector imports are bound by the tune_mnist module/function checks.
+    active = _ACTIVE_ADAPTIVE_GLOBALS.get()
     for module_name, aliases in consumers:
         module = sys.modules.get(module_name)
+        # A source-checkout import can execute the same file under a second name.
+        if module_name == 'adaptive_search' and active is not None:
+            for name, expected in aliases:
+                if active.get(name) is not expected:
+                    _selection_failure()
+            if getattr(module, '__dict__', None) is active:
+                continue
         if module is not None:
             for name, expected in aliases:
                 if getattr(module, name, None) is not expected:
@@ -1016,7 +1615,9 @@ def runtime_fingerprint(*, check_inventory=True, native_threads=1):
     # pools at every observation; shallow calls still reuse package inventories.
     common_files = dict(files)
     pools = _native_pool_fingerprint(files, native_threads=native_threads)
-    for path in (Path(sys.executable), Path(__file__), Path(__file__).with_name('phase_threads.py'),
+    for path in (Path(sys.executable), Path(__file__), Path(checkpoint_admission.__file__),
+                 Path(checkpoint_frozen.__file__), Path(checkpoint_pipeline_cache.__file__),
+                 Path(__file__).with_name('phase_threads.py'),
                  _preprocessing_source(), _selection_source(),
                  Path(inspect.getsourcefile(CandidateEvaluator))):
         name = str(path.absolute())
@@ -1197,29 +1798,94 @@ def _checkpoint_error_modes():
     return np.geterr()
 
 
+def _fold_cpu_count():
+    # Relative inner requests use joblib's own count. On Windows its
+    # optional psutil provider can translate an OS error into AccessDenied.
+    try:
+        return cpu_count()
+    except (OSError, getattr(sys.modules.get('psutil'), 'AccessDenied', PermissionError)):
+        return None
+
+
+def _stock_fold_threading():
+    return BACKENDS.get('threading') is ThreadingBackend and _stock_pool_class(ThreadingBackend)
+
+
+def _require_sequential_fold_backend(active=None):
+    # Joblib can also select this backend inside a threaded pair.
+    if not _stock_pool_class(SequentialBackend):
+        raise CheckpointError('Checkpointed CV requires the standard sequential backend for inline fold work')
+    if active is None:
+        # With a stock resolver and shared-memory support, a fresh sequential
+        # backend always wins. Completed replays need no backend setup here.
+        if SequentialBackend.supports_sharedmem is True and named_kernel_worker_count_v1(2) is not None:
+            return
+        # Validate the same private fold scope on a new, partial or complete run.
+        backend = SequentialBackend(nesting_level=1)
+        with parallel_config(backend=backend, n_jobs=1):
+            verified = _inline_kernel_dispatch(backend)
+    else:
+        verified = _inline_kernel_dispatch(active)
+    if not verified:
+        raise CheckpointError('Checkpointed CV could not verify sequential kernel dispatch')
+
+
+def _threaded_fold_kernels(active=None):
+    def known_widths():
+        return (named_kernel_worker_count_v1(2) == 2
+                and named_kernel_worker_count_v1(-1) is not None)
+
+    if active is not None:
+        return get_active_backend()[0] is active and known_widths()
+    if known_widths():
+        return True
+    # The outer backend can differ from the private threaded fold. Checking
+    # its actual named-kernel resolver starts no executor or worker.
+    backend = ThreadingBackend(nesting_level=1)
+    with parallel_config(backend=backend, n_jobs=1):
+        return get_active_backend()[0] is backend and known_widths()
+
+
 def _fold_joblib_policy():
     # Fresh joblib threads can start with NumPy's default error modes. Ordinary
     # sklearn kernels can use such threads even for a single fold.
     defaults = dict(divide='warn', over='warn', under='ignore', invalid='warn')
+    _require_sequential_fold_backend()
     if np.geterr() != defaults:
         return {'backend': 'sequential'}
     backend, _ = get_active_backend()
-    if (BACKENDS.get('threading') is not ThreadingBackend
+    if (not _stock_fold_threading()
             or type(backend) not in (LokyBackend, MultiprocessingBackend, ThreadingBackend)
             or backend.nesting_level or backend.effective_n_jobs(2) == 1):
         return {'backend': 'sequential'}
-    return {'backend': 'threading', 'cpu_count': cpu_count()}
+    count = _fold_cpu_count()
+    if count is None or not _threaded_fold_kernels():
+        return {'backend': 'sequential'}
+    policy = {'backend': 'threading', 'cpu_count': count}
+    if count > 1:
+        pair_cpus = available_worker_cpus()
+        if pair_cpus != count:
+            policy['pair_worker_cpus'] = pair_cpus
+    return policy
 
 
-def _check_fold_capacity(policy):
+def _check_fold_capacity(policy, *, backend=None):
     # Negative explicit requests such as n_jobs=-1 use this worker's CPU
     # count. Reused processes can have a different affinity or environment.
+    _require_sequential_fold_backend(backend if policy['backend'] == 'sequential' else None)
     if policy['backend'] == 'threading':
         # sklearn's parallel pairwise kernels select "threading" by name.
-        if BACKENDS.get('threading') is not ThreadingBackend:
+        if not _stock_fold_threading():
             raise CheckpointError('Worker joblib threading backend differs from the frozen CV identity')
-        if cpu_count() != policy['cpu_count']:
+        if not _threaded_fold_kernels(backend):
+            raise CheckpointError('Worker named-kernel dispatch differs from the frozen threaded CV identity')
+        count = _fold_cpu_count()
+        if count is None:
+            raise CheckpointError('Worker joblib CPU count could not be verified')
+        if count != policy['cpu_count']:
             raise CheckpointError('Worker joblib CPU count differs from the frozen CV identity')
+        if count > 1 and available_worker_cpus() != policy.get('pair_worker_cpus', count):
+            raise CheckpointError('Worker CPU budget for pair fitting differs from the frozen CV identity')
 
 
 def _capture_worker_config():
@@ -1242,7 +1908,9 @@ def _with_worker_config(function):
 def _execution_runtime_probe(estimator):
     # The real task payload has already deserialized/imported its estimator.
     # No fitting, prediction, scoring or random-state draws occur here.
-    _stable(estimator)
+    received = _received_parameters(estimator)
+    checkpoint_admission.check_frozen_policy(received)
+    _stable(received)
     with threadpool_limits(limits=1):
         return _stable(runtime_fingerprint())
 
@@ -1304,72 +1972,181 @@ def _row_diagnostics(rows, y=None):
     return result
 
 
-def diagnostics(estimator, y=None):
-    """Copy reported scalar/small-array facts without inventing convergence claims."""
-    from ensemble_dwd import OvOClassifier
-    from ensemble_dwd.estimator import _base_diagnostics
+_NO_FACT = object()
+_INTEGER_FACTS = {id(int), *(id(np.dtype(code).type) for code in
+                            np.typecodes['Integer'] + np.typecodes['UnsignedInteger'])}
+_SCALAR_FACTS = _INTEGER_FACTS | {id(bool), id(float), id(str), *(id(np.dtype(code).type) for code in
+                                   np.typecodes['Float'] + '?U')}
+_DIAGNOSTIC_NAMES = ('n_iter_', 'total_iterations_', 'iterations_per_attempt_', 'converged_',
+                     'criterion_reached_', 'objective_tolerance_met_', 'optimality_met_', 'fit_status_',
+                     'stopping_reason_', 'termination_reason_', 'backend_', 'backend_used_',
+                     'gradient_inf_norm_', 'rkhs_gradient_norm_', 'dual_gap_',
+                     'equality_residual_', 'dual_equality_residual_', 'stationarity_residual_',
+                     'returned_iteration_', 'support_counts_', 'n_support_', 'gamma_',
+                     'cache_hit_', 'cache_status_', 'base_diagnostics_', 'final_objective_',
+                     'stationarity_checked_', 'C_conversion_finite_', 'prediction_precision_')
+_DIAGNOSTIC_STORAGE = frozenset((*_DIAGNOSTIC_NAMES, 'steps', '_n_support', 'diagnostics_', 'final_estimator_',
+                                'estimators_', 'selected_indices_', 'subset_indices_'))
 
-    if isinstance(estimator, CandidateEvaluator):
-        estimator = getattr(estimator, 'estimator_', estimator.estimator)
-    if hasattr(estimator, 'steps') and estimator.steps:
-        # Keep the one-step diagnostic adapter for pipeline-like estimators.
-        estimator, _ = pipeline_terminal(estimator.steps[-1][1])
+
+def _stored_fact(model, name, default=None):
+    value = inspect.getattr_static(model, name, default)
+    # A native Python slot can be read directly. Other descriptors may execute
+    # user code on the very model that will make the held-out prediction.
+    if type(value) is MemberDescriptorType:
+        try:
+            return value.__get__(model, type(model))
+        except (AttributeError, TypeError):
+            return default
+    if inspect.getattr_static(type(value), '__get__', None) is not None:
+        return default
+    return value
+
+
+def _stored_facts(model):
+    """Read ordinary fields together, resolving slots and class declarations only when present."""
+    kind = type(model)
+    fields = {}
+    declared = {}
+    dictionary = None
+    for base in reversed(type.__getattribute__(kind, '__mro__')):
+        namespace = type.__getattribute__(base, '__dict__')
+        for name in namespace.keys() & _DIAGNOSTIC_STORAGE:
+            declared[name] = namespace[name]
+        descriptor = namespace.get('__dict__')
+        if ((type(descriptor) is GetSetDescriptorType or type(descriptor) is MemberDescriptorType)
+                and descriptor.__name__ == '__dict__'
+                and descriptor.__objclass__ is base):
+            dictionary = descriptor
+    if dictionary is not None:
+        state = dictionary.__get__(model, kind)
+        fields = {k: value for k, value in dict.items(state) if type(k) is str and k in _DIAGNOSTIC_STORAGE}
+    # A data descriptor can hide a same-named instance field. Resolve the
+    # current class declarations anew, including edits made after an earlier report.
+    for name, member in declared.items():
+        stored = _NO_FACT if type(member) is property else _stored_fact(model, name, _NO_FACT)
+        if stored is _NO_FACT:
+            fields.pop(name, None)
+        else:
+            fields[name] = stored
+    return fields
+
+
+def _copy_fact(value, *, solver=False, ancestors=()):
+    """Detach plain diagnostic data before any JSON or solver reporting hooks run."""
+    kind = type(value)
+    if value is None or id(kind) in _SCALAR_FACTS:
+        return value
+    if id(value) in ancestors:
+        return _NO_FACT
+    if kind is dict:
+        # Solver histories may contain large arrays. Its v1 projection reads
+        # only nested mappings of scalars, so leave other values untouched.
+        return {key: copied for key, item in value.items() if type(key) is str
+                and (copied := _copy_fact(item, solver=solver, ancestors=(*ancestors, id(value)))) is not _NO_FACT}
+    if solver:
+        return _NO_FACT
+    if kind is np.ndarray and value.dtype.kind in 'biufU':
+        return value
+    if kind is list or kind is tuple:
+        items = [_copy_fact(item, ancestors=(*ancestors, id(value))) for item in value]
+        if all(item is not _NO_FACT for item in items):
+            return items
+    return _NO_FACT
+
+
+def _index_rows(value):
+    if type(value) is np.ndarray:
+        return value.ndim == 1 and value.dtype.kind in 'iu'
+    return (type(value) is list or type(value) is tuple) and all(id(type(i)) in _INTEGER_FACTS for i in value)
+
+
+def diagnostics(estimator, y=None, *, _ensemble_final=False, _parents=()):
+    """Copy stored facts without evaluating optional properties on a fitted estimator."""
+    if issubclass(type(estimator), CandidateEvaluator):
+        estimator = _stored_fact(estimator, 'estimator_', _stored_fact(estimator, 'estimator'))
+    if id(estimator) in _parents:
+        return {}
+    _parents = (*_parents, id(estimator))
+    if issubclass(type(estimator), FrozenEstimator):
+        # Its row indices belong to the earlier fit. Preserve the stored row
+        # identities without indexing labels from this evaluation fold.
+        # The owned checkpoint wrapper guards reads of its stored predictor.
+        wrapped = (estimator.estimator if type(estimator) is checkpoint_frozen._CheckpointFrozen
+                   else _stored_fact(estimator, 'estimator'))
+        return diagnostics(wrapped, _ensemble_final=_ensemble_final, _parents=_parents)
+    fields = _stored_facts(estimator)
+    step = plain_final_step(fields.get('steps'))
+    if step is not None:
+        terminal, _ = pipeline_terminal(step[1])
+        return diagnostics(terminal, y, _ensemble_final=_ensemble_final, _parents=_parents)
     result = {}
-    names = ('n_iter_', 'total_iterations_', 'iterations_per_attempt_', 'converged_',
-             'criterion_reached_', 'objective_tolerance_met_', 'optimality_met_', 'fit_status_',
-             'stopping_reason_', 'termination_reason_', 'backend_', 'backend_used_',
-             'gradient_inf_norm_', 'rkhs_gradient_norm_', 'dual_gap_',
-             'equality_residual_', 'dual_equality_residual_', 'stationarity_residual_',
-             'returned_iteration_', 'support_counts_', 'n_support_', 'gamma_',
-             'cache_hit_', 'cache_status_', 'base_diagnostics_', 'final_objective_',
-             'stationarity_checked_', 'C_conversion_finite_', 'prediction_precision_')
-    for name in names:
-        if not hasattr(estimator, name):
+    if (type(estimator) is SVC or type(estimator) is NuSVC) and '_n_support' in fields:
+        # Both stock classifiers expose their stored per-class counts via a property.
+        fields['n_support_'] = fields['_n_support']
+    for name in _DIAGNOSTIC_NAMES:
+        if name not in fields:
             continue
-        value = json_safe(getattr(estimator, name))
+        if _ensemble_final and name in ('termination_reason_', 'objective_tolerance_met_', 'optimality_met_'):
+            raw = stored_stopping_value(estimator, name, _NO_FACT)
+        else:
+            raw = fields[name]
+        raw = _copy_fact(raw)
+        if raw is _NO_FACT:
+            continue
+        value = json_safe(raw)
         if len(_canonical(value)) <= 32768:
             result[name] = value
-        elif name == 'base_diagnostics_' and isinstance(estimator, EnsembleKernelDWD):
+        elif name == 'base_diagnostics_' and type(estimator) is EnsembleKernelDWD:
             # Preserve compact stop counts when detailed solver records exceed the receipt limit.
-            flags = json_safe(getattr(estimator, 'converged_', None))
+            flags = _copy_fact(fields.get('converged_'))
+            flags = None if flags is _NO_FACT else json_safe(flags)
             count = int(estimator.M)
             result['base_stationarity'] = base_stationarity(value, flags, count)
-            if 'n_iter_' not in result and hasattr(estimator, 'n_iter_'):
+            iterations = fields.get('n_iter_')
+            if 'n_iter_' not in result and _index_rows(iterations):
                 # Both detailed records and the iteration vector exceeded the limit.
                 # The last entry belongs to the separately recorded final learner.
-                iterations = np.asarray(estimator.n_iter_)
+                iterations = np.asarray(iterations)
                 if iterations.shape == (count + 1,) and iterations.dtype.kind in 'iu':
                     result['base_iteration_cap'] = {
                         'max_iter': int(estimator.max_iter),
                         'reached': int(np.count_nonzero(iterations[:-1] >= estimator.max_iter))}
-    solver = _base_diagnostics(estimator).get('solver_diagnostics')
-    if solver:
-        result['solver_diagnostics'] = solver
-    final = getattr(estimator, 'final_estimator_', None)
-    fitted_ovo = isinstance(estimator, OvOClassifier) and hasattr(estimator, 'estimators_')
-    if y is not None and (fitted_ovo or hasattr(estimator, 'subset_indices_')
-                          or hasattr(estimator, 'selected_indices_')):
+    if 'diagnostics_' in fields:
+        solver = compact_solver_diagnostics_v1(_copy_fact(fields['diagnostics_'], solver=True))
+        if solver:
+            result['solver_diagnostics'] = solver
+    final = fields.get('final_estimator_')
+    children = fields.get('estimators_') if type(estimator) is OvOClassifier else None
+    fitted_ovo = type(children) is list or type(children) is tuple
+    subsets = fields.get('subset_indices_')
+    has_subsets = (type(subsets) is list or type(subsets) is tuple) and all(map(_index_rows, subsets))
+    selected = fields.get('selected_indices_')
+    has_selected = _index_rows(selected)
+    if y is not None and (fitted_ovo or has_subsets or has_selected):
         y = _training_labels(y)
-    if hasattr(estimator, 'subset_indices_'):
-        result['subset_sizes'] = [len(rows) for rows in estimator.subset_indices_]
-        result['subset_rows'] = [_row_diagnostics(rows, y) for rows in estimator.subset_indices_]
-    if hasattr(estimator, 'selected_indices_'):
-        result['selected_size'] = len(estimator.selected_indices_)
-        result['selected_rows'] = _row_diagnostics(estimator.selected_indices_, y)
+    if has_subsets:
+        result['subset_sizes'] = [len(rows) for rows in subsets]
+        result['subset_rows'] = [_row_diagnostics(rows, y) for rows in subsets]
+    if has_selected:
+        result['selected_size'] = len(selected)
+        result['selected_rows'] = _row_diagnostics(selected, y)
     if final is not None and final is not estimator:
-        result['final_estimator'] = diagnostics(final)
+        result['final_estimator'] = diagnostics(final, _ensemble_final=type(estimator) is EnsembleKernelDWD,
+                                                _parents=_parents)
     if fitted_ovo:
         # Only OvO's fitted children represent class pairs. Binary ensembles
         # already summarize their base fits in base_diagnostics_.
         result['pairwise_estimators'] = []
-        for pair, child in zip(estimator.pairs_, estimator.estimators_, strict=True):
+        for pair, child in zip(estimator.pairs_, children, strict=True):
             pair_y = None
             if y is not None:
                 first = _class_mask(y, pair[0])
                 included = first | _class_mask(y, pair[1])
                 pair_y = np.where(first[included], 1, -1)
             result['pairwise_estimators'].append(
-                {'pair': json_safe(tuple(map(_label_value, pair))), 'diagnostics': diagnostics(child, pair_y)})
+                {'pair': json_safe(tuple(map(_label_value, pair))),
+                 'diagnostics': diagnostics(child, pair_y, _parents=_parents)})
     return result
 
 
@@ -1396,6 +2173,13 @@ def _unchanged_methods(estimator):
     cls = type(estimator)
     return (cls in _REUSE_METHODS
             and {name: value for name, value in vars(cls).items() if callable(value)} == _REUSE_METHODS[cls])
+
+
+def _parameter_column(candidates, name):
+    # Each candidate contributes one object, even when its parameter is a
+    # sequence of column selectors or a multidimensional array.
+    values = np.fromiter((params.get(name) for params in candidates), dtype=object, count=len(candidates))
+    return np.ma.array(values, mask=[name not in params for params in candidates])
 
 
 def _reuse_parameter_types(value):
@@ -1552,14 +2336,21 @@ def _fold_equivalence(candidate, identity, fold, y_train):
     return proof
 
 
+def _fold_task(identity, candidate_identity, fold, frozen_parameters=None):
+    fields = {'identity': identity, 'estimator': candidate_identity, 'fold': fold}
+    if frozen_parameters is not None:
+        fields['frozen_parameters'] = frozen_parameters
+    return _digest(fields)
+
+
 def _validate_equivalence(record, identity, task):
     proof = record.get('equivalent_fold')
     if proof is None:
         return None
     try:
+        submitted = record['parameters'] if proof.get('binds_frozen_parameters') is True else None
         if (_equivalence_key(proof, identity, record['fold']) != proof['key']
-                or _digest({'identity': identity, 'estimator': proof['candidate_identity'],
-                            'fold': record['fold']}) != task):
+                or _fold_task(identity, proof['candidate_identity'], record['fold'], submitted) != task):
             raise CheckpointError('Equivalent-fold proof does not match its task')
     except (KeyError, IndexError, TypeError, ValueError, OverflowError) as error:
         raise CheckpointError('Malformed equivalent-fold proof') from error
@@ -1793,7 +2584,7 @@ def _restore_alias_sources(folder, identity, token, missing, alias_paths, valida
                 # Reparse this captured image so concurrent changes cannot swap
                 # different bytes in after the preceding source validation.
                 content = path.read_bytes()
-                envelope = json.loads(content.decode('utf-8'), object_pairs_hook=_unique_object,
+                envelope = report_json_loads(content.decode('utf-8'), object_pairs_hook=_unique_object,
                     parse_constant=lambda value: (_ for _ in ()).throw(CheckpointError('Nonfinite JSON token')))
                 if envelope != {'payload': record, 'sha256': expected[task]}:
                     raise CheckpointError('Matching source attempt changed during recovery')
@@ -1818,10 +2609,34 @@ def _restore_alias_sources(folder, identity, token, missing, alias_paths, valida
         return [recovered[task][0] for task in sorted(recovered)]
 
 
+def _checked_worker_model(estimator, parameters, identity, task, fold):
+    # A process reducer may lose a constructor setting on the fixed template.
+    # Apply the grid row before checking, since an explicit setter can restore it.
+    checkpoint_admission.check_frozen_policy(estimator, {key: [value] for key, value in parameters.items()})
+    model = clone(estimator).set_params(**parameters)
+    checkpoint_admission.check_frozen_policy(model)
+    if _fold_task(identity, _stable(model), fold) != task:
+        raise CheckpointError('Worker transport changed the configured candidate before fold execution. '
+                              'Check named scoring rules on the worker and use a serializer that '
+                              'preserves the configuration, or use jobs=1.')
+    return model
+
+
 @_with_worker_config
 def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, y,
               train, validation, fold, error_policy, failure_dir, *, equivalent_fold=None,
-              pair_recovery=None, fold_joblib=None):
+              pair_recovery=None, fold_joblib=None, check_transport=False):
+    if isinstance(X, _FoldArray):
+        X, y = X.as_input(), y.as_input()
+    estimator, parameters = _received_parameters(estimator), _received_parameters(parameters)
+    prepared = parameters if isinstance(parameters, _FrozenFold) else None
+    model = None
+    if prepared is not None:
+        checkpoint_admission.check_frozen_policy(prepared.model)
+        parameters = prepared.checked_parameters(identity, task, fold)
+        model = prepared.model
+    elif check_transport:
+        model = _checked_worker_model(estimator, parameters, identity, task, fold)
     folder = Path(folder)
     with _Lease(folder / 'locks' / (task + '.lock')):
         owner = _read_json(folder / 'owner.json')
@@ -1858,25 +2673,48 @@ def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, 
             # fold and an outer worker. Ordinary explicit child requests can
             # still use threads under the recorded threading backend.
             policy = fold_joblib if fold_joblib is not None else {'backend': 'sequential'}
-            backend = ThreadingBackend if policy['backend'] == 'threading' else SequentialBackend
-            with (threadpool_limits(limits=1),
-                  parallel_config(backend=backend(nesting_level=1), n_jobs=1)):
-                _check_fold_capacity(policy)
+            kind = ThreadingBackend if policy['backend'] == 'threading' else SequentialBackend
+            backend = kind(nesting_level=1)
+            with threadpool_limits(limits=1), parallel_config(backend=backend, n_jobs=1):
+                _check_fold_capacity(policy, backend=backend)
                 observed_runtime = _stable(runtime_fingerprint(check_inventory=False))
                 if observed_runtime != runtime:
                     raise CheckpointError('Worker runtime differs from the frozen CV identity'
                                           + _runtime_mismatch_details(runtime, observed_runtime))
-                model = clone(estimator).set_params(**parameters)
+                if model is None:
+                    model = clone(estimator).set_params(**parameters)
+                _check_legacy_rng_fit(model)
+                _check_pipeline_cache(model)
                 if context is None:
                     evaluator = CandidateEvaluator(model, error_policy=error_policy, failure_dir=failure_dir)
                 else:
                     from pair_recovery import FoldEvaluator
                     evaluator = FoldEvaluator(model, context, error_policy=error_policy, failure_dir=failure_dir)
+                if prepared is not None and checkpoint_frozen.has_custom_frozen_clone(model):
+                    try:
+                        evaluator.estimator = checkpoint_frozen.checked_fit_clone(model)
+                    except checkpoint_frozen.FrozenCheckpointError as exc:
+                        raise CheckpointError(str(exc)) from exc
+                    evaluator._use_checked_fit_clone = True
+                # A grid can replace the estimator or change the first pipeline
+                # step's input contract. Query the configured candidate once,
+                # before fitting, for both the training and validation views.
+                train_columns = None
+                if get_tags(evaluator.estimator).input_tags.pairwise:
+                    if X.shape[0] != X.shape[1]:
+                        raise ValueError('A pairwise CV candidate requires a square training matrix.')
+                    train_columns = train
                 started = perf_counter()
-                evaluator.fit(X[train], y[train])
+                with (defer_fit_warning() as outcomes,
+                      checkpoint_pipeline_cache.fit_context(evaluator, runtime) as fitted_inputs):
+                    evaluator.fit(feature_view(X, train, columns=train_columns, for_estimator=True), y[train])
                 fit_time = perf_counter() - started
                 started = perf_counter()
-                score = eligible_accuracy(evaluator, X[validation], y[validation])
+                with checkpoint_pipeline_cache.scoring_context(fitted_inputs):
+                    if prepared is not None and prepared.binds_frozen_parameters and evaluator.eligible_:
+                        fitted_inputs.check_model(evaluator.estimator_)
+                    score = eligible_accuracy(
+                        evaluator, feature_view(X, validation, columns=train_columns, for_estimator=True), y[validation])
                 score_time = perf_counter() - started
                 if evaluator.eligible_:
                     if not math.isfinite(score):
@@ -1887,7 +2725,7 @@ def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, 
                     if error_policy != 'nan' or failure['category'] not in ('ineligible_selection', 'ineligible_subset'):
                         raise CheckpointError('Unexpected ineligible result')
                 # Check core package/native guards and newly loaded pools before committing.
-                _check_fold_capacity(policy)
+                _check_fold_capacity(policy, backend=backend)
                 observed_runtime = _stable(runtime_fingerprint(check_inventory=False))
                 if observed_runtime != runtime:
                     raise CheckpointError('Worker runtime changed during the fit'
@@ -1897,6 +2735,9 @@ def _fit_fold(folder, identity, runtime, token, task, estimator, parameters, X, 
                           'fit_time': fit_time, 'score_time': score_time,
                           'accuracy_counts': deepcopy(getattr(evaluator, 'accuracy_counts_', None)),
                           'failure': failure, 'diagnostics': diagnostics(evaluator, y[train])}
+                if any(outcomes):
+                    record['diagnostics']['ensemble_solver_outcomes'] = {
+                        'bases': dict(outcomes[0]), 'finals': dict(outcomes[1])}
                 _validate_accuracy_counts(record, len(validation))
                 if context is not None:
                     from pair_recovery import annotate_record, validate_summary
@@ -1981,8 +2822,11 @@ def _reuse_fold(folder, identity, runtime, token, task, parameters, fold, proof,
 @_with_worker_config
 def _fit_fold_group(folder, identity, runtime, token, estimator, X, y, error_policy,
                     failure_dir, members, source_task=None, *, pair_recovery=None,
-                    fold_joblib=None):
+                    fold_joblib=None, check_transport=False):
     """Dispatch one representative, then commit aliases; never reuse failures."""
+    if isinstance(X, _FoldArray):
+        X, y = X.as_input(), y.as_input()
+    estimator = _received_parameters(estimator)
     completed = []
     if pair_recovery is not None and source_task is None:
         # Scheduling hint only: fit_pipeline still validates every parent/pair
@@ -1991,13 +2835,20 @@ def _fit_fold_group(folder, identity, runtime, token, estimator, X, y, error_pol
         members = sorted(members, key=lambda member: not
                          (folder / 'pair-stores' / member[2]).exists())
     for ci, fi, task, parameters, train, validation, proof in members:
+        parameters = _received_parameters(parameters)
         if source_task is not None and proof is not None:
+            if isinstance(parameters, _FrozenFold):
+                checkpoint_admission.check_frozen_policy(parameters.model)
+                parameters = parameters.checked_parameters(identity, task, fi)
+            elif check_transport:
+                _checked_worker_model(estimator, parameters, identity, task, fi)
             result = _reuse_fold(folder, identity, runtime, token, task, parameters, fi, proof, source_task,
                                  validation_size=len(validation))
         else:
             result = _fit_fold(folder, identity, runtime, token, task, estimator, parameters,
                                X, y, train, validation, fi, error_policy, failure_dir,
-                               equivalent_fold=proof, pair_recovery=pair_recovery, fold_joblib=fold_joblib)
+                               equivalent_fold=proof, pair_recovery=pair_recovery, fold_joblib=fold_joblib,
+                               check_transport=check_transport)
             if proof is not None and result[0]['state'] == 'complete':
                 source_task = task
         if pair_recovery is not None and 'equivalent_reuse' in result[0]:
@@ -2126,6 +2977,14 @@ class CheckpointedCV:
     that saved runtime and every actual worker checks it before and after work.
     Workers inherit the caller's scikit-learn configuration. Resume requires
     the same configuration and a checkpoint that recorded it.
+    Estimator identities also include explicit local transformer output settings
+    from ``set_output``, including those on nested pipeline steps.
+    Supported scikit-learn FrozenEstimator inputs include the pretrained model
+    in the checkpoint identity. Each fold uses a private copy of that snapshot.
+    A custom step can receive independent numeric data from an admitted step.
+    If an unverified component can access the frozen predictor, the search
+    raises CheckpointError identifying the path. Use ordinary cross-validation
+    for custom consumers that copy, calibrate, or serialize the predictor.
     Joblib defaults to one inner job during fold fitting and scoring. Explicit
     estimator job counts can use threads with default NumPy error modes.
     Nondefault modes, an enclosing sequential backend, or an already nested
@@ -2137,6 +2996,8 @@ class CheckpointedCV:
     list/tuple distinctions. Older checkpoint directories cannot be resumed;
     use a new run directory. Custom scalar/container subclasses and object,
     structured or metadata-bearing array parameters are unsupported here.
+    Estimators with a custom sklearn clone must use independently owned
+    array parameters, including in nested settings retained by that clone.
 
     ``reuse_equivalent_folds='auto'`` (the default) or True
     reuses successful folds for exact built-in
@@ -2212,6 +3073,8 @@ class CheckpointedCV:
             raise ValueError('pair_recovery_max_bytes requires pair_recovery=True')
         self.pair_recovery, self.pair_recovery_max_bytes = pair_recovery, pair_recovery_max_bytes
         self._pair_recovery_config = None
+        checkpoint_admission.check_frozen_policy(estimator)
+        checkpoint_admission.check_guarded_provenance(estimator, provenance)
         if pair_recovery:
             from pair_recovery import normalize_config, validate_supported
             if cv_seeds is not None:
@@ -2221,8 +3084,14 @@ class CheckpointedCV:
         self.folder = _io_path(Path(run_dir) / 'cv-checkpoints')
         # Caller-owned arrays and RNG objects may change after entering a context.
         # Own immutable data and a cloned estimator so saved identities stay true.
-        self.estimator, self.X = clone(estimator), np.array(X, copy=True)
-        self.y = np.array(preserve_text_sequence(y), copy=True)
+        check_parameter_transport(estimator)
+        template = _snapshot_inputs(estimator)
+        self._frozen_template = template is not estimator
+        with checkpoint_frozen.candidate_clones():
+            self.estimator = _clone_checkpoint_template(template)
+        self._features = FeatureMatrix(X)
+        values = self._features.values
+        self.y = owned_data_array(preserve_text_sequence(checkpoint_input(y, 'training labels')))
         self.cv_seeds = validate_cv_seeds(cv_seeds)
         self.seed_parameter = seed_parameter
         if self.cv_seeds is None:
@@ -2234,13 +3103,12 @@ class CheckpointedCV:
             if seed_parameter not in parameters:
                 raise ValueError('seed_parameter must name an existing random_state parameter')
             validate_seed(parameters[seed_parameter], name='estimator sampling seed')
-        if self.X.ndim != 2 or self.y.ndim != 1 or len(self.X) != len(self.y) or self.X.dtype.hasobject or self.y.dtype.hasobject:
+        if values.ndim != 2 or self.y.ndim != 1 or len(values) != len(self.y) or values.dtype.hasobject or self.y.dtype.hasobject:
             raise ValueError('Checkpointed examples require dense numeric X and one-dimensional labels')
-        if self.pair_recovery and (self.X.dtype.kind not in 'biuf'
-                or self.y.dtype.kind not in 'biuf' or not np.isfinite(self.X).all()
+        if self.pair_recovery and (values.dtype.kind not in 'biuf'
+                or self.y.dtype.kind not in 'biuf' or not np.isfinite(values).all()
                 or not np.isfinite(self.y).all()):
             raise ValueError('Pair recovery requires dense finite numeric data and labels')
-        self.X.setflags(write=False)
         self.y.setflags(write=False)
         self.folds = _folds(folds, len(self.y))
         self.jobs, self.error_policy = int(jobs), error_policy
@@ -2248,7 +3116,13 @@ class CheckpointedCV:
         self.reuse_equivalent_folds = reuse_equivalent_folds
         self.lease, self.token, self.identity = None, None, None
 
+    @property
+    def X(self):
+        return self._features.as_input()
+
     def __enter__(self):
+        checkpoint_admission.check_frozen_policy(self.estimator)
+        checkpoint_admission.check_guarded_provenance(self.estimator, self.provenance)
         self.folder.mkdir(parents=True, exist_ok=True)
         preparation = None
         # A failed contender must leave any active session on this object intact.
@@ -2271,7 +3145,7 @@ class CheckpointedCV:
                 if self.resume:
                     raise CheckpointError('No checkpoint identity exists for this run')
                 self.execution_runtime = (self.runtime if self.jobs == 1 else
-                    preparation.probe(self.estimator))
+                    preparation.probe(_worker_parameters(self.estimator)))
             _require_execution_compatible(self.execution_runtime, self.runtime)
             if self.jobs == 1 and _canonical(self.execution_runtime) != _canonical(self.runtime):
                 raise CheckpointError('Serial execution runtime differs from the frozen CV identity')
@@ -2285,10 +3159,13 @@ class CheckpointedCV:
             self.identity = {'schema': SCHEMA, 'data': data_fingerprint(self.X, self.y),
                              'folds': [{'train': array_fingerprint(t), 'validation': array_fingerprint(v)} for t, v in self.folds],
                              'estimator': _stable(self.estimator), 'error_policy': self.error_policy,
+                             'frozen_policy': 'guarded-v1',
                              'scoring': 'accuracy', 'accuracy_aggregation': ACCURACY_AGGREGATION,
                              'native_threads': 1, 'fold_joblib': _fold_joblib_policy(),
                              'runtime': self.execution_runtime,
                              'provenance': _stable(self.provenance)}
+            if self._frozen_template and (aliases := _frozen_alias_identity(self.estimator)):
+                self.identity['frozen_alias_paths'] = aliases
             if self.pair_recovery:
                 self.identity['pair_recovery'] = deepcopy(self._pair_recovery_config)
             if self.reuse_equivalent_folds:
@@ -2414,8 +3291,10 @@ class CheckpointedCV:
 
     def search(self, candidate_grid, *, stage='cv'):
         call_started = perf_counter()
+        self._active()
+        checkpoint_admission.check_frozen_policy(self.estimator, candidate_grid)
+        checkpoint_admission.check_guarded_provenance(self.estimator, self.provenance, grid=candidate_grid)
         if self.cv_seeds is not None or (self.identity is not None and 'seed_policy' in self.identity):
-            self._active()
             if self.identity.get('seed_policy') != self._seed_policy():
                 raise CheckpointError('Sampling-seed policy changed during this run')
         if self.cv_seeds is None:
@@ -2425,19 +3304,24 @@ class CheckpointedCV:
                 search.work_summary_['search_call_count'] = 1
             return search
         started = perf_counter()
-        candidates = list(ParameterGrid(candidate_grid))
-        if not candidates:
-            raise ValueError('At least one candidate is required')
+        candidates = _checkpoint_candidates(candidate_grid)
+        owned_candidates = _snapshot_inputs(candidates)
+        isolate_search = self._frozen_template or owned_candidates is not candidates
         expanded, profiles = [], []
+        frozen_sources = [] if isolate_search else None
+        frozen_keys = []
         _, terminal_path, _ = ensemble_parameter_path(self.estimator)
         other_parameter = self.seed_parameter.split('__') != [*terminal_path, 'random_state']
         terminal_seeds = []
         ancestors = _seed_ancestors(self.seed_parameter)
-        for parameters in candidates:
+        for parameters, owned in zip(candidates, owned_candidates):
             validate_seed_parameters(parameters, self.seed_parameter)
-            candidate = clone(self.estimator)
-            original = candidate.get_params(deep=True)
-            candidate.set_params(**parameters)
+            with checkpoint_frozen.candidate_clones():
+                candidate = clone(self.estimator)
+                original = candidate.get_params(deep=True)
+                with _setter_parameters(parameters, owned, self._frozen_template, isolate_search) as setters:
+                    candidate = _apply_candidate_parameters(candidate, setters,
+                                                            frozen=self._frozen_template or owned is not parameters)
             profiles.append(dwd_stopping_profile(candidate, seeds=self.cv_seeds, seed_parameter=self.seed_parameter))
             if other_parameter:
                 terminal_seeds.append(self._report_seed(candidate, profiles[-1]))
@@ -2446,11 +3330,18 @@ class CheckpointedCV:
                     or self.seed_parameter not in changed
                     or changed[self.seed_parameter] != original[self.seed_parameter]):
                 raise ValueError('Multi-seed CV cannot replace the sampling-seed path')
+            if frozen_sources is not None:
+                source = (_frozen_submission(candidate, owned)
+                          if self._frozen_template or owned is not parameters else None)
+                frozen_sources.append(source)
+                frozen_keys.append(_frozen_candidate_sha256(candidate, source))
             for seed in self.cv_seeds:
                 expanded.append({name: [value] for name, value in
                                  {**parameters, self.seed_parameter: seed}.items()})
-        raw = self._search_single_seed(expanded, stage=stage, _include_records=True)
+        source_options = {'_seed_sources': frozen_sources} if frozen_sources is not None else {}
+        raw = self._search_single_seed(expanded, stage=stage, _include_records=True, **source_options)
         search = self._aggregate_seeds(candidates, raw, started)
+        search.frozen_candidate_sha256_ = tuple(frozen_keys) if frozen_sources is not None else (None,) * len(candidates)
         if other_parameter:
             search.checkpoint_summary_['candidate_sampling_seeds'] = terminal_seeds
         if any(profiles):
@@ -2540,8 +3431,7 @@ class CheckpointedCV:
         valid = np.isfinite(means)
         results['rank_test_score'] = score_ranks(results)
         for name in sorted(set().union(*(params.keys() for params in candidates))):
-            results['param_estimator__' + name] = np.ma.array(
-                [params.get(name) for params in candidates], mask=[name not in params for params in candidates], dtype=object)
+            results['param_estimator__' + name] = _parameter_column(candidates, name)
         counts = []
         for si, seed in enumerate(self.cv_seeds):
             selected = [records[ci * n_seeds + si, fi] for ci in range(n_candidates) for fi in range(n_folds)]
@@ -2569,14 +3459,17 @@ class CheckpointedCV:
             search.best_index_, search.best_params_, search.best_score_ = index, results['params'][index], float(means[index])
         return search
 
-    def _search_single_seed(self, candidate_grid, *, stage='cv', _include_records=False):
+    def _search_single_seed(self, candidate_grid, *, stage='cv', _include_records=False, _seed_sources=None):
         self._active()
+        X = self.X
         self._check_runtime()
         if _fold_joblib_policy() != self.identity['fold_joblib']:
             raise CheckpointError('Fold joblib policy changed during this run')
-        candidates = list(ParameterGrid(candidate_grid))
-        if not candidates:
-            raise ValueError('At least one candidate is required')
+        candidates = _checkpoint_candidates(candidate_grid)
+        # A grid can offer the same pretrained model in many parameter combinations.
+        # Capture each distinct input once at the start of this search call.
+        owned_candidates = _snapshot_inputs(candidates) if _seed_sources is None else candidates
+        isolate_search = self._frozen_template or owned_candidates is not candidates or _seed_sources is not None
         sources, restored_sources = {}, []
         if self.reuse_equivalent_folds:
             # Receipts are the index: a representative committed before a parent
@@ -2600,81 +3493,117 @@ class CheckpointedCV:
                 for saved in restored_sources:
                     sources.setdefault(saved['equivalent_fold']['key'], saved['task_sha256'])
         work, records, seen, profiles, sampling_seeds = [], {}, set(), [], []
+        frozen_keys = []
         for candidate_index, parameters in enumerate(candidates):
             # Validate changed estimator parameters, including any newly unseeded setting.
-            candidate = clone(self.estimator).set_params(**parameters)
+            source = None if _seed_sources is None else _seed_sources[candidate_index // len(self.cv_seeds)]
+            if source is not None:
+                # Bind every draw to the frozen predictor captured before seed
+                # expansion, even when the caller later refits a shared input.
+                seed = parameters[self.seed_parameter]
+                with checkpoint_frozen.candidate_clones():
+                    candidate = clone(source.model)
+                candidate = _apply_candidate_parameters(candidate, {self.seed_parameter: seed}, frozen=True)
+                receipt = {name: seed if name == self.seed_parameter else source.parameters[name] for name in parameters}
+                submitted = _FrozenFold(candidate, receipt)
+            else:
+                candidate, submitted = _configured_candidate(self.estimator, parameters, self._frozen_template,
+                                                              owned=owned_candidates[candidate_index],
+                                                              isolate_search=isolate_search)
+            receipt_params = submitted.parameters if isinstance(submitted, _FrozenFold) else parameters
+            if isolate_search:
+                checkpoint_admission.check_frozen_policy(candidate)
             if not _include_records:
                 profile = dwd_stopping_profile(candidate)
                 profiles.append(profile)
                 sampling_seeds.append(self._report_seed(candidate, profile))
             candidate_identity = _stable(candidate)
+            frozen_parameters = submitted.frozen_parameter_identity() if isinstance(submitted, _FrozenFold) else None
+            _check_legacy_rng_fit(candidate)
+            _check_pipeline_cache(candidate)
+            if not _include_records:
+                frozen_keys.append(_frozen_candidate_sha256(candidate, submitted,
+                                   identities=[candidate_identity, frozen_parameters]))
             if self.pair_recovery:
                 from pair_recovery import validate_supported
                 validate_supported(candidate)
+            worker_submission = None
             for fold, (train, validation) in enumerate(self.folds):
                 proof = (_fold_equivalence(candidate, self.identity_sha256, fold, self.y[train])
                          if self.reuse_equivalent_folds else None)
-                task = _digest({'identity': self.identity_sha256, 'estimator': candidate_identity, 'fold': fold})
+                if proof is not None and frozen_parameters is not None:
+                    proof['binds_frozen_parameters'] = True
+                task = _fold_task(self.identity_sha256, candidate_identity, fold, frozen_parameters)
                 if task in seen:
                     raise ValueError('Duplicate candidate/fold in one checkpointed search')
                 seen.add(task)
                 result_path = self.folder / 'folds' / (task + '.json')
                 if result_path.exists():
-                    saved = _valid_fold(result_path, self.identity_sha256, task, parameters=parameters, fold=fold,
+                    saved = _valid_fold(result_path, self.identity_sha256, task, parameters=receipt_params, fold=fold,
                                         validation_size=len(validation))
                     if self.reuse_equivalent_folds and saved.get('equivalent_fold') != proof:
                         raise CheckpointError('Saved equivalent-fold eligibility or identity changed')
                     if self.pair_recovery:
                         from pair_recovery import cleanup_saved_fold
                         saved = cleanup_saved_fold(self.folder, self.identity_sha256, self.execution_runtime,
-                            self.token, task, parameters, fold, train, validation, self.X, self.y,
+                            self.token, task, receipt_params, fold, train, validation, X, self.y,
                             self._pair_recovery_config)
                     records[candidate_index, fold] = (saved, True)
                 else:
-                    work.append((candidate_index, fold, task, parameters, train, validation, proof))
+                    if worker_submission is None:
+                        worker_submission = _worker_parameters(submitted) if self.jobs > 1 else submitted
+                    work.append((candidate_index, fold, task, worker_submission, train, validation, proof))
         started = perf_counter()
-        # Workers commit each result before returning; bounded dispatch never queues an unbounded grid.
-        fold_options = dict(pair_recovery=self._pair_recovery_config,
-                            fold_joblib=self.identity['fold_joblib'])
-        with parallel_config(backend='loky', inner_max_num_threads=1), threadpool_limits(limits=1):
-            # Joblib may advance these generators from a dispatch callback thread.
-            worker_config = _capture_worker_config() if self.jobs > 1 else None
-            if self.reuse_equivalent_folds:
-                groups = {}
-                for member in work:
-                    proof = member[-1]
-                    key = proof['key'] if proof is not None else member[2]
-                    groups.setdefault(key, []).append(member)
-                arguments = (self.folder, self.identity_sha256, self.execution_runtime, self.token,
-                             self.estimator, self.X, self.y, self.error_policy,
-                             str(self.folder.parent / 'failures'))
-                if self.jobs == 1:
-                    for key, members in groups.items():
-                        for ci, fi, result in _fit_fold_group(*arguments, members, sources.get(key), **fold_options):
-                            records[ci, fi] = result
+        if work:
+            # Workers commit each result before returning; bounded dispatch never queues an unbounded grid.
+            fold_options = dict(pair_recovery=self._pair_recovery_config,
+                                fold_joblib=self.identity['fold_joblib'])
+            fold_X, fold_y = X, self.y
+            fold_estimator = self.estimator
+            if self.jobs > 1:
+                fold_options['check_transport'] = True
+                fold_estimator = _worker_parameters(self.estimator)
+                fold_X = _FoldArray(np.asarray(X), self._features.names)
+                fold_y = _FoldArray(self.y)
+            with parallel_config(backend='loky', inner_max_num_threads=1), threadpool_limits(limits=1):
+                # Joblib may advance these generators from a dispatch callback thread.
+                worker_config = _capture_worker_config() if self.jobs > 1 else None
+                if self.reuse_equivalent_folds:
+                    groups = {}
+                    for member in work:
+                        proof = member[-1]
+                        key = proof['key'] if proof is not None else member[2]
+                        groups.setdefault(key, []).append(member)
+                    arguments = (self.folder, self.identity_sha256, self.execution_runtime, self.token,
+                                 fold_estimator, fold_X, fold_y, self.error_policy,
+                                 str(self.folder.parent / 'failures'))
+                    if self.jobs == 1:
+                        for key, members in groups.items():
+                            for ci, fi, result in _fit_fold_group(*arguments, members, sources.get(key), **fold_options):
+                                records[ci, fi] = result
+                    else:
+                        completed = Parallel(n_jobs=self.jobs, pre_dispatch=self.jobs, batch_size=1)(
+                            delayed(_fit_fold_group)(*arguments, members, sources.get(key),
+                                worker_config=worker_config, **fold_options)
+                            for key, members in groups.items())
+                        for group in completed:
+                            for ci, fi, result in group:
+                                records[ci, fi] = result
+                elif self.jobs == 1:
+                    for ci, fi, task, params, train, validation, _ in work:
+                        records[ci, fi] = _fit_fold(self.folder, self.identity_sha256, self.execution_runtime, self.token,
+                            task, self.estimator, params, X, self.y, train, validation, fi,
+                            self.error_policy, str(self.folder.parent / 'failures'),
+                            **fold_options)
                 else:
                     completed = Parallel(n_jobs=self.jobs, pre_dispatch=self.jobs, batch_size=1)(
-                        delayed(_fit_fold_group)(*arguments, members, sources.get(key),
+                        delayed(_fit_fold)(self.folder, self.identity_sha256, self.execution_runtime, self.token,
+                            task, fold_estimator, params, fold_X, fold_y, train, validation, fi,
+                            self.error_policy, str(self.folder.parent / 'failures'),
                             worker_config=worker_config, **fold_options)
-                        for key, members in groups.items())
-                    for group in completed:
-                        for ci, fi, result in group:
-                            records[ci, fi] = result
-            elif self.jobs == 1:
-                for ci, fi, task, params, train, validation, _ in work:
-                    records[ci, fi] = _fit_fold(self.folder, self.identity_sha256, self.execution_runtime, self.token,
-                        task, self.estimator, params, self.X, self.y, train, validation, fi,
-                        self.error_policy, str(self.folder.parent / 'failures'),
-                        **fold_options)
-            else:
-                completed = Parallel(n_jobs=self.jobs, pre_dispatch=self.jobs, batch_size=1)(
-                    delayed(_fit_fold)(self.folder, self.identity_sha256, self.execution_runtime, self.token,
-                        task, self.estimator, params, self.X, self.y, train, validation, fi,
-                        self.error_policy, str(self.folder.parent / 'failures'),
-                        worker_config=worker_config, **fold_options)
-                    for ci, fi, task, params, train, validation, _ in work)
-                for (ci, fi, *_), result in zip(work, completed):
-                    records[ci, fi] = result
+                        for ci, fi, task, params, train, validation, _ in work)
+                    for (ci, fi, *_), result in zip(work, completed):
+                        records[ci, fi] = result
         self._check_runtime()
         n_candidates, n_folds = len(candidates), len(self.folds)
         results = {'params': [{'estimator__' + key: value for key, value in params.items()} for params in candidates]}
@@ -2696,8 +3625,7 @@ class CheckpointedCV:
         means = results['mean_test_score']
         results['rank_test_score'] = score_ranks(results)
         for name in sorted(set().union(*(params.keys() for params in candidates))):
-            results['param_estimator__' + name] = np.ma.array([params.get(name) for params in candidates],
-                                                            mask=[name not in params for params in candidates], dtype=object)
+            results['param_estimator__' + name] = _parameter_column(candidates, name)
         summary = {'stage': str(stage), 'candidate_count': n_candidates, 'fold_count': n_folds,
                    'reused_folds': sum(reused for _, reused in records.values()),
                    'new_folds': sum(not reused for _, reused in records.values()),
@@ -2731,6 +3659,7 @@ class CheckpointedCV:
         if _include_records:
             search._fold_records_ = records
         else:
+            search.frozen_candidate_sha256_ = tuple(frozen_keys)
             self._report_eligibility(summary, records, n_candidates, 1)
             summary['candidate_sampling_seeds'] = sampling_seeds
             if any(profiles):
@@ -2738,4 +3667,16 @@ class CheckpointedCV:
         if np.any(valid):
             index = int(max(np.flatnonzero(valid), key=lambda i: score_value(results, i)))
             search.best_index_, search.best_params_, search.best_score_ = index, results['params'][index], float(means[index])
+        # Every candidate/seed/fold is present here, including in multi-seed
+        # searches. Replayed and equivalent evaluations retain their counts.
+        totals = Counter(), Counter()
+        for row, _ in records.values():
+            outcomes = row.get('diagnostics', {}).get('ensemble_solver_outcomes')
+            if outcomes:
+                totals[0].update(outcomes['bases'])
+                totals[1].update(outcomes['finals'])
+        warn_for_outcomes(totals, subject=f"Checkpointed CV stage {stage!r}",
+                          details="Totals cover recorded outcomes across candidate/seed/fold "
+                                  "evaluations, including reused results. "
+                                  "Inspect checkpoint_summary_['diagnostics'] for each fold.")
         return search

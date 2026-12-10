@@ -207,7 +207,7 @@ class RatioWorkflowTests(unittest.TestCase):
         folder = new_run_directory(self.root / 'actual-policy')
         pipeline = Pipeline([('ensemble', EndpointRatioSurface())])
         grid = {'ensemble__C': [.5, 1., 2.], 'ensemble__gamma': [.25, .5, 1.],
-                'ensemble__sv_selection_ratio': [.4, .6, .8]}
+                'ensemble__sv_selection_ratio': [.4, .6, .8], 'ensemble__random_state': [np.int32(42)]}
         config = replace(self.config, max_candidates=100, top_k=1)
         ratio = RatioRefinementConfig(max_rounds=3, ratio_tol=.05, stable_rounds=2)
         old_bracket = {'previous_coefficient_winner': True}
@@ -269,6 +269,10 @@ class RatioWorkflowTests(unittest.TestCase):
         self.assertTrue(replay['resumed_completed'])
         self.assertEqual(json.loads(mirror.read_text(encoding='utf-8')), original_mirror)
         self.assertEqual(replay['ratio_policy_state'], result['ratio_policy_state'])
+        for record in (result, replay):
+            best = record['ratio_policy_state']['best_parameters']
+            self.assertIs(type(best['ensemble__random_state']), np.int32)
+            self.assertEqual(best, record['cv_results']['params'][record['ratio_policy_state']['best_candidate_index']])
 
     def test_changed_ratio_settings_refuse_resume_before_work_or_status_replacement(self):
         folder = new_run_directory(self.root / 'identity')

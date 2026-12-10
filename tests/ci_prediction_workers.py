@@ -1,15 +1,14 @@
 """Exercise real OvO prediction workers in the isolated installed-wheel CI job."""
 
 from collections import Counter
-import sys
 import threading
 
 import numpy as np
-from joblib import cpu_count
 from threadpoolctl import ThreadpoolController
 
 from dwd.gen_kern_dwd import KernGDWD
 from dwd.prediction import supports_threaded_prediction_v1
+from dwd.runtime import available_worker_cpus
 from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
 
 
@@ -47,13 +46,13 @@ def check_workers(model, query, method_name, expected):
             except threading.BrokenBarrierError as error:
                 raise AssertionError(f"{description}: only one scoring worker reached the barrier") from error
 
-    previous_caller, previous_workers = sys.getprofile(), threading.getprofile()
+    # Observe helpers without turning the caller into a profiled prediction.
+    # The call counter below covers every expected pair in every query batch.
+    previous_workers = threading.getprofile()
     try:
         threading.setprofile(observe)
-        sys.setprofile(observe)
         actual = getattr(model, method_name)(query)
     finally:
-        sys.setprofile(previous_caller)
         threading.setprofile(previous_workers)
 
     assert len(widths) == 2 and caller not in widths, (description, caller, widths)
@@ -69,21 +68,22 @@ def check_workers(model, query, method_name, expected):
 
 
 def main():
-    if cpu_count() < 2:
+    if available_worker_cpus() < 2:
         raise RuntimeError("The installed-wheel prediction smoke requires two available CPUs.")
-    offsets = np.linspace(-0.3, 0.3, 8)
+    # 2,419 query rows against three 82-row bases exercise two actual scoring workers.
+    offsets = np.linspace(-0.3, 0.3, 41)
     X = np.vstack([np.column_stack((center + offsets, offsets**2)) for center in (-3, 0, 3)])
     y = np.repeat(np.array([2**63 + 1, 2**63 + 4, 2**63 + 9], dtype=np.uint64), len(offsets))
-    query = X[::3][::-1]
+    query = np.tile(X[::3], (59, 1))[::-1]
     options = dict(kernel="rbf", lambd=0.05, stopping="fixed", max_iter=5)
     for estimator in (
         KernGDWD(kernel_kws={"gamma": 0.5}, **options),
         EnsembleKernelDWD(M=1, theta=1.0, sv_selection_ratio=1.0, gamma=0.5, **options),
     ):
-        model = OvOClassifier(estimator, prediction_batch_size=5, prediction_jobs=1).fit(X, y)
+        model = OvOClassifier(estimator, prediction_batch_size=303, prediction_jobs=1).fit(X, y)
         labels = model.predict(query)
         votes = model.vote_counts(query)
-        np.testing.assert_array_equal(labels, y[::3][::-1], strict=True)
+        np.testing.assert_array_equal(labels, np.tile(y[::3], 59)[::-1], strict=True)
         np.testing.assert_array_equal(labels, model.classes_[votes.argmax(axis=1)], strict=True)
         np.testing.assert_array_equal(votes.sum(axis=1), np.full(len(query), 3, dtype=np.int64),
                                       strict=True)

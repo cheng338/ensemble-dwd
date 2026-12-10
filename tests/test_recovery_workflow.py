@@ -179,6 +179,34 @@ def assert_scores_equal(left, right):
     assert left.best_index_ == right.best_index_
 
 
+def test_named_partial_pair_resume_preserves_fold_schema(panel, monkeypatch):
+    import pandas as pd
+
+    root, X, y, folds = panel
+    names = pd.Index([np.str_("signal\0"), "\ud83d\ude00"], dtype=object)
+    named = pd.DataFrame(X, columns=names)
+    inputs = (root, named, y, folds)
+    ordinary = execute(inputs, "named-plain", "full", pair=False)
+    with interrupt_after_two_pairs(), pytest.raises(KeyboardInterrupt, match="two committed pairs"):
+        execute(inputs, "named-partial", "full", pair=True)
+
+    relabeled = named.set_axis(["signal\0", "\U0001f600"], axis=1)
+    with pytest.raises(cp.CheckpointError):
+        execute((root, relabeled, y, folds), "named-partial", "full", pair=True, resume=True)
+
+    observed = []
+    score = cp.eligible_accuracy
+    def check_columns(evaluator, held_out, target):
+        observed.append(tuple(evaluator.estimator_.feature_names_in_))
+        assert list(held_out.columns) == ["signal\0", "\ud83d\ude00"]
+        return score(evaluator, held_out, target)
+
+    monkeypatch.setattr(cp, "eligible_accuracy", check_columns)
+    resumed = execute(inputs, "named-partial", "full", pair=True, resume=True)
+    assert observed == [("signal\0", "\ud83d\ude00")]
+    assert_scores_equal(resumed, ordinary)
+
+
 @pytest.mark.parametrize('mode', ['full', 'lean', 'retained'])
 def test_partial_pair_payload_recovery_matches_plain_science(panel, mode):
     root = panel[0]

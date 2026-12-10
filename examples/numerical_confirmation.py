@@ -2,7 +2,7 @@
 
 The original search remains authoritative. Confirmation never promotes a new
 winner, alters stopping tolerances, certifies convergence, or scores held-out
-data. Its independent checkpoint context cannot replay original-budget folds.
+data. Confirmation uses the same fresh or checkpointed evaluator as the search.
 """
 from collections import Counter
 from copy import deepcopy
@@ -16,10 +16,12 @@ from joblib import hash as parameter_hash
 import numpy as np
 from sklearn.base import clone
 
-from cv_checkpoint import CheckpointError, CheckpointedCV
+from checkpoint_admission import check_frozen_policy
+from cv_checkpoint import (CheckpointError, CheckpointedCV, _apply_candidate_parameters, _clone_checkpoint_template,
+                           _configured_candidate, _frozen_candidate_sha256, _snapshot_inputs)
 from ensemble_dwd import EnsembleKernelDWD
 from evaluation_reporting import base_stationarity, ensemble_parameter_path
-from search_support import _io_path, bare_parameters, json_safe
+from search_support import _io_path, bare_parameters, copy_search_record, json_safe
 from search_support import score_value, score_ranks, exact_accuracy_available
 
 
@@ -92,11 +94,12 @@ def validate_confirmation(pipeline, initial_grid, search_config, confirmation):
                       'residual_check_order': target.residual_check_order})
 
 
-def _slice_results(results, indices, parameters):
+def _slice_results(results, indices, parameters, *, checkpointing=True):
     """Keep fold and timing evidence in original candidate order and labels."""
     names = ('mean_test_score', 'std_test_score', 'mean_fit_time', 'std_fit_time',
              'mean_score_time', 'std_score_time')
-    selected = {'params': deepcopy(parameters)}
+    selected = {'params': copy_search_record(parameters, parameters=True) if checkpointing else
+                [dict(candidate) for candidate in parameters]}
     if 'accuracy_evidence' in results:
         selected['accuracy_evidence'] = [deepcopy(results['accuracy_evidence'][index]) for index in indices]
     if 'stationarity' in results:
@@ -109,7 +112,7 @@ def _slice_results(results, indices, parameters):
 
 def _candidate_evidence(search, index, n_folds):
     current = search.cv_results_
-    summary = search.checkpoint_summary_
+    summary = search.stage_summary_ if hasattr(search, 'stage_summary_') else search.checkpoint_summary_
     result = {'mean_cv_accuracy': float(current['mean_test_score'][index]),
               'accuracy_evidence': deepcopy(current.get('accuracy_evidence', [None] * len(current['params']))[index]),
               'fold_scores': [float(current[f'split{fold}_test_score'][index])
@@ -268,14 +271,76 @@ def compare_rankings(baseline, confirmation):
                                    zip(score_ranks(confirmation, exact=exact), eligible)]}
 
 
+def _shortlist_model(template, candidate, frozen_template):
+    configured, submitted = _configured_candidate(template, candidate, frozen_template)
+    return configured, _frozen_candidate_sha256(configured, submitted)
+
+
+def _check_frozen_baseline(search, index, key):
+    # The public parameter objects can all alias the caller's refitted model.
+    # Only the digest recorded at the original evaluation attests its fit.
+    history = getattr(search, 'frozen_candidate_sha256_', None)
+    if history is None:
+        if key is not None:
+            raise ValueError('The original stage has no recorded frozen candidate identity.')
+    elif (type(history) is not tuple or len(history) != len(search.cv_results_['params'])
+          or history[index] != key):
+        raise ValueError('The frozen confirmation model differs from its original stage evidence.')
+
+
+def _insufficient_shortlist(report):
+    return json_safe({**report, 'state': 'needs_review',
+                      'reasons': ['Confirmation requires at least two fully valid original candidates.'],
+                      'stopping_reason': 'insufficient_confirmation_candidates'})
+
+
+def _run_fresh_confirmation(*, report, pipeline, parameters, results, rows, searches, folds, X, y,
+                            run_dir, config, search_config, jobs, error_policy, cv_seeds,
+                            seed_parameter, started):
+    from fresh_cv import fresh_stage_search
+
+    indices = report['shortlist_indices']
+    if len(indices) < 2:
+        return _insufficient_shortlist(report)
+
+    baseline_stage_summaries = {}
+    for index, candidate in zip(indices, parameters, strict=True):
+        stage, local_index = rows[index]['stage'], rows[index]['stage_index']
+        search = searches[stage]
+        configured = clone(pipeline).set_params(**clone(candidate, safe=False))
+        report['shortlist'].append({
+            'candidate_index': index, 'parameters': candidate,
+            'source_stage': stage, 'source_stage_index': int(local_index),
+            'baseline': _candidate_evidence(search, local_index, len(folds)),
+            'profile': validate_confirmation(configured, {}, search_config, config)})
+        baseline_stage_summaries[stage] = {
+            'scope': 'Entire original stage, including candidates outside the shortlist.',
+            'stage_summary': {key: search.stage_summary_[key] for key in
+                              ('candidate_count', 'fold_count', 'seed_count', 'evaluation_count',
+                               'executed_folds', 'wall_seconds') if key in search.stage_summary_}}
+
+    higher = clone(pipeline).set_params(**{report['profile']['parameter']: config.max_iter})
+    failure_dir = None if run_dir is None else _io_path(Path(run_dir) / 'failures')
+    confirmation = fresh_stage_search(
+        higher, parameters, X, y, folds, jobs=jobs, error_policy=error_policy,
+        cv_seeds=cv_seeds, seed_parameter=seed_parameter, failure_dir=failure_dir)
+    report['stage_summary'] = confirmation.stage_summary_
+    baseline_results = _slice_results(results, indices, parameters, checkpointing=False)
+    return _complete_confirmation_report(report, baseline_results, parameters, confirmation,
+                                         baseline_stage_summaries, len(folds), started,
+                                         checkpointing=False)
+
+
 def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y,
                                run_dir, config, search_config, jobs, error_policy,
-                               resume, cv_seeds, seed_parameter,
-                               reuse_equivalent_folds, parent_identity,
-                               pair_recovery=False, pair_recovery_max_bytes=None):
-    """Evaluate a frozen shortlist in an independent, resumable CV context."""
+                               resume=False, cv_seeds=None, seed_parameter=None,
+                               reuse_equivalent_folds='auto', parent_identity=None,
+                               pair_recovery=False, pair_recovery_max_bytes=None, checkpointing=True):
+    """Evaluate the original shortlist on fixed training folds at a higher iteration cap."""
     from tune_mnist import ranked_valid_indices
 
+    if type(checkpointing) is not bool:
+        raise ValueError('checkpointing must be boolean.')
     if type(pair_recovery) is not bool:
         raise ValueError('pair_recovery must be boolean.')
     if pair_recovery_max_bytes is not None:
@@ -285,28 +350,50 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
             raise ValueError('pair_recovery_max_bytes must be a nonnegative integer or None.')
     if pair_recovery and cv_seeds is not None:
         raise ValueError('Pair recovery does not support multi-seed CV.')
+    if not checkpointing and (pair_recovery or resume or
+                              (isinstance(reuse_equivalent_folds, (bool, np.bool_))
+                               and reuse_equivalent_folds)):
+        raise ValueError('Resume, pair recovery and equivalent-fold reuse require checkpointing.')
     started = perf_counter()
-    profile = validate_confirmation(pipeline, {}, search_config, config)
     indices = [int(index) for index in ranked_valid_indices(results)[:config.top_k]]
-    parameters = [deepcopy(results['params'][index]) for index in indices]
+    if checkpointing:
+        # Reconstructed durable rows and stage records can invoke a reducer.
+        # Admit every source before inspecting the pipeline or hashing choices.
+        grids = []
+        for index in indices:
+            row = rows[index]
+            stage_result = searches[row['stage']].cv_results_
+            original = bare_parameters(stage_result['params'][row['stage_index']])
+            for mapping in (results['params'][index], row['params'], original):
+                grids.append({name: [value] for name, value in mapping.items()})
+        check_frozen_policy(pipeline, grids or None)
+    profile = validate_confirmation(pipeline, {}, search_config, config)
+    parameters = [copy_search_record(results['params'][index], parameters=True) if checkpointing else
+                  dict(results['params'][index]) for index in indices]
     for candidate in parameters:
         validate_confirmation(pipeline, candidate, search_config, config)
-    hashes = [parameter_hash(candidate) for candidate in parameters]
-    if len(set(hashes)) != len(hashes):
-        raise ValueError('The confirmation shortlist contains duplicate candidate identities.')
     report = {'config': asdict(config), 'profile': profile,
               'profile_scope': 'Original pipeline defaults; each shortlist profile includes its candidate overrides.',
               'candidate_count': len(indices), 'shortlist_indices': indices,
-              'shortlist': [], 'parent_identity_sha256': parent_identity,
+              'shortlist': [],
               'final_model_policy': 'Retain the original selected parameters and iteration cap; hold final fitting if review is required.',
               'interpretation': 'This training-only shortlist diagnostic measures iteration-cap sensitivity. It does not certify convergence, a global optimum, or new-budget parameter brackets.',
               'held_out_scored': False, 'final_refit_performed': False}
-    if len(indices) < 2:
-        return json_safe({**report, 'state': 'needs_review',
-                          'reasons': ['Confirmation requires at least two fully valid original candidates.'],
-                          'stopping_reason': 'insufficient_confirmation_candidates'})
+    if not checkpointing:
+        return _run_fresh_confirmation(
+            report=report, pipeline=pipeline, parameters=parameters, results=results,
+            rows=rows, searches=searches, folds=folds, X=X, y=y, run_dir=run_dir,
+            config=config, search_config=search_config, jobs=jobs, error_policy=error_policy,
+            cv_seeds=cv_seeds, seed_parameter=seed_parameter, started=started)
 
-    baseline_evidence, baseline_stage_summaries = [], {}
+    from adaptive_search import _own_frozen_grid
+    hashes = [parameter_hash(candidate) for candidate in parameters]
+    if len(set(hashes)) != len(hashes):
+        raise ValueError('The confirmation shortlist contains duplicate candidate identities.')
+    report['parent_identity_sha256'] = parent_identity
+    template = _snapshot_inputs(pipeline)
+    frozen_template = template is not pipeline
+    baseline_stage_summaries, frozen_keys, child_grid = {}, [], []
     for index, candidate, digest in zip(indices, parameters, hashes, strict=True):
         row = rows[index]
         stage, local_index = row['stage'], row['stage_index']
@@ -321,13 +408,30 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
                 or results.get('accuracy_evidence', [None] * len(results['params']))[index] !=
                    search.cv_results_.get('accuracy_evidence', [None] * len(search.cv_results_['params']))[local_index]):
             raise ValueError('The confirmation baseline does not match its original stage evidence.')
+        # Capture an independent evaluation grid before checking the marker.
+        # A caller can refit a public model even after this check has finished.
+        grid = {name: [value] for name, value in candidate.items()}
+        _, owned, _ = _own_frozen_grid(template, grid)
+        child_grid.append(owned)
+        selected = {name: values[0] for name, values in owned.items()}
+        configured, frozen_key = _shortlist_model(template, selected, frozen_template)
+        _check_frozen_baseline(search, local_index, frozen_key)
+        frozen_keys.append(frozen_key)
+        for prior in (original, row['params']):
+            if candidate.keys() == prior.keys() and all(candidate[k] is prior[k] for k in candidate):
+                continue
+            if frozen_key is not None or _snapshot_inputs(prior) is not prior:
+                if _shortlist_model(template, prior, frozen_template)[1] != frozen_key:
+                    raise ValueError('The frozen confirmation model differs from its original stage evidence.')
+        if len(indices) < 2:
+            continue
         evidence = _candidate_evidence(search, local_index, len(folds))
-        baseline_evidence.append(evidence)
         report['shortlist'].append({'candidate_index': index, 'parameters': candidate,
                                    'parameter_hash': digest, 'source_stage': stage,
                                    'source_stage_index': int(local_index), 'baseline': evidence,
-                                   'profile': validate_confirmation(
-                                       clone(pipeline).set_params(**candidate), {}, search_config, config)})
+                                   'profile': validate_confirmation(configured, {}, search_config, config)})
+        if frozen_key is not None:
+            report['shortlist'][-1]['frozen_estimator_sha256'] = frozen_key
         baseline_stage_summaries[stage] = {
             'scope': 'Entire original stage, including candidates outside the shortlist.',
             # Detailed diagnostics and seed receipts are already retained for
@@ -340,7 +444,11 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
                              'equivalent_fold_policy', 'timing_policy', 'axes')
                 if name in search.checkpoint_summary_}}
 
-    higher = clone(pipeline).set_params(**{profile['parameter']: config.max_iter})
+    if len(indices) < 2:
+        return _insufficient_shortlist(report)
+
+    higher = _apply_candidate_parameters(_clone_checkpoint_template(template), {profile['parameter']: config.max_iter},
+                                         frozen=frozen_template)
     child_dir = Path(run_dir) / 'numerical-confirmation'
     checkpoint_dir = _io_path(child_dir / 'cv-checkpoints')
     child_exists = (checkpoint_dir / 'identity.json').exists()
@@ -360,6 +468,8 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
                   'baseline_scores_hash': parameter_hash({key: value for key, value in baseline_results.items()
                     if key in ('mean_test_score', 'accuracy_evidence') or (key.startswith('split') and key.endswith('_test_score'))}),
                   'source_sha256': source_hash}
+    if any(key is not None for key in frozen_keys):
+        provenance['shortlist_frozen_estimator_sha256'] = frozen_keys
     pair_options = {}
     if pair_recovery:
         pair_options = {'pair_recovery': True, 'pair_recovery_max_bytes': pair_recovery_max_bytes}
@@ -370,18 +480,25 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
                         provenance=provenance, reuse_equivalent_folds=reuse_equivalent_folds,
                         cv_seeds=cv_seeds, seed_parameter=seed_parameter, **pair_options) as checkpoint:
         _io_path(child_dir / 'failures').mkdir(parents=True, exist_ok=True)
-        confirmation = checkpoint.search(
-            [{name: [value] for name, value in candidate.items()} for candidate in parameters],
-            stage='numerical_confirmation')
+        confirmation = checkpoint.search(child_grid, stage='numerical_confirmation')
         report['checkpoint_identity_sha256'] = checkpoint.identity_sha256
-        report['checkpoint_summary'] = deepcopy(confirmation.checkpoint_summary_)
+        report['checkpoint_summary'] = copy_search_record(confirmation.checkpoint_summary_)
         report['checkpoint_summary'].setdefault(
             'executed_folds', report['checkpoint_summary']['new_folds'])
         report['checkpoint_summary'].setdefault('equivalent_reused_folds', 0)
 
-    confirmed = _slice_results(confirmation.cv_results_, list(range(len(indices))), parameters)
+    return _complete_confirmation_report(report, baseline_results, parameters, confirmation,
+                                         baseline_stage_summaries, len(folds), started)
+
+
+def _complete_confirmation_report(report, baseline_results, parameters, confirmation,
+                                  baseline_stage_summaries, n_folds, started, *, checkpointing=True):
+    indices = report['shortlist_indices']
+    baseline_evidence = [item['baseline'] for item in report['shortlist']]
+    confirmed = _slice_results(confirmation.cv_results_, list(range(len(indices))), parameters,
+                               checkpointing=checkpointing)
     comparison = compare_rankings(baseline_results, confirmed)
-    confirmation_evidence = [_candidate_evidence(confirmation, index, len(folds))
+    confirmation_evidence = [_candidate_evidence(confirmation, index, n_folds)
                              for index in range(len(indices))]
     for position, item in enumerate(report['shortlist']):
         before, after = baseline_evidence[position], confirmation_evidence[position]
@@ -401,6 +518,7 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
                   confirmation_ranking=[indices[index] for index in comparison['confirmation_order']],
                   baseline_stage_summaries=baseline_stage_summaries,
                   diagnostics_summary={
-                      'baseline': _diagnostic_summary(baseline_evidence, profile['max_iter']),
-                      'confirmation': _diagnostic_summary(confirmation_evidence, config.max_iter)})
-    return json_safe(report)
+                      'baseline': _diagnostic_summary(baseline_evidence, report['profile']['max_iter']),
+                      'confirmation': _diagnostic_summary(confirmation_evidence, report['config']['max_iter'])})
+    from planner_choices import retain_confirmation_parameters
+    return retain_confirmation_parameters(json_safe(report), parameters)

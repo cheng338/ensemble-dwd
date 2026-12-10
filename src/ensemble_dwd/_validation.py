@@ -1,13 +1,24 @@
 """Validation shared by real-valued estimators and their examples."""
 
 from collections import OrderedDict, defaultdict
+from inspect import getattr_static
 
 import numpy as np
 from scipy.sparse import issparse
 
+from dwd.preprocessing import check_feature_names
 from dwd.labels import (
     comparison_labels, prepare_classification_target, validate_dense_classification_data,
 )
+
+
+class _FeatureScoreMixin:
+    def score(self, X, y, sample_weight=None):
+        """Return accuracy, checking named input before a custom predictor."""
+        if (type(self).__getattribute__ is not object.__getattribute__
+                or getattr_static(self, "predict") is not type(self)._schema_checked_predict):
+            check_feature_names(self, X)
+        return super().score(X, y, sample_weight=sample_weight)
 
 
 def _plain_kernel_options(options):

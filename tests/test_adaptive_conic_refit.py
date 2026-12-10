@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 import pytest
-from workflow_refit_support import faer_thread_limit
+from workflow_refit_support import faer_thread_limit, observe_method_calls
 from sklearn.base import clone
 from sklearn.feature_selection import SelectFromModel
 from sklearn.linear_model import LinearRegression
@@ -151,19 +151,14 @@ def ensemble_workflow(tmp_path, monkeypatch):
     owner = EnsembleKernelDWD(M=1, theta=1., sv_selection_ratio=1., base_jobs=2,
                               stopping='fixed', max_iter=3, random_state=42)
     fits, predictions = [], []
-    fit, predict = EnsembleKernelDWD.fit, EnsembleKernelDWD.predict
+    def observe_fit(arguments):
+        fits.append((len(arguments['y']), arguments['self'].base_jobs))
 
-    def observe_fit(self, X, y):
-        fits.append((len(y), self.base_jobs))
-        return fit(self, X, y)
+    def observe_predict(arguments):
+        predictions.append((len(arguments['X']), arguments['self'].base_jobs))
 
-    def observe_predict(self, X):
-        predictions.append((len(X), self.base_jobs))
-        return predict(self, X)
-
-    monkeypatch.setattr(EnsembleKernelDWD, 'fit', observe_fit)
-    monkeypatch.setattr(EnsembleKernelDWD, 'predict', observe_predict)
-    return workflow, owner, fits, predictions
+    with observe_method_calls({EnsembleKernelDWD.fit: observe_fit, EnsembleKernelDWD.predict: observe_predict}):
+        yield workflow, owner, fits, predictions
 
 
 @pytest.mark.parametrize('route', ['adaptive', 'recover-template', 'recover-stock'])

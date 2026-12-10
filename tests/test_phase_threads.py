@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 from joblib import effective_n_jobs, parallel_config
+from joblib.parallel import BACKENDS, SequentialBackend, ThreadingBackend
 from runtime_test_support import synthetic_runtime
 from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin, clone
 from sklearn.neighbors import KNeighborsTransformer
@@ -447,7 +448,8 @@ class PhaseWorkflowTests(unittest.TestCase):
                 candidate = WorkerSurface(n_jobs=3, base_jobs=4)
                 self.pipeline.set_params(ensemble=candidate)
                 self.grid['ensemble__n_jobs'] = [2]
-                with parallel_config(backend='threading', n_jobs=3), threadpool_limits(3):
+                with (patch.dict(BACKENDS, sequential=ThreadingBackend),
+                      parallel_config(backend='threading', n_jobs=3), threadpool_limits(3)):
                     before = observed_counts()
                     result = self.run_workflow('workers-' + str(legacy), legacy=legacy)
                     self.assertEqual(observed_counts(), before)
@@ -463,6 +465,83 @@ class PhaseWorkflowTests(unittest.TestCase):
                 self.assertEqual((candidate.n_jobs, candidate.base_jobs), (3, 4))
                 self.assertEqual(self.grid['ensemble__n_jobs'], [2])
                 self.assertEqual(result['selection']['parameters']['ensemble__n_jobs'], 2)
+
+    def test_replaced_sequential_registration_preserves_strict_final_and_held_out_kernels(self):
+        from dwd.gen_kern_dwd import KernGDWD
+
+        self.pipeline = Pipeline([('model', KernGDWD(kernel='laplacian',
+            kernel_kws={'gamma': 1., 'n_jobs': 2}, random_state=42, stopping='fixed', max_iter=3))])
+        self.grid = {}
+        self.y = np.tile([0, 1], 4)
+        self.folds = [([0, 1], [2, 3]), ([4, 5], [6, 7])]
+        self.test_X = np.array([[2000.], [2000.1]])
+        self.test_y = np.array([0, 1])
+        for phase in ('final_refit', 'held_out_scoring'):
+            with self.subTest(phase=phase):
+                self.X = np.arange(8, dtype=float)[:, None] / 10
+                if phase == 'final_refit':
+                    self.X[4:] += 1000.  # Each CV fold spans only its local cluster.
+                with (patch.dict(BACKENDS, sequential=ThreadingBackend), np.errstate(under='raise'),
+                      self.assertRaisesRegex(FloatingPointError, 'underflow')):
+                    self.run_workflow(phase, legacy=True, error_policy='raise')
+                directory = self.base / phase
+                status = json.loads((directory / 'status.json').read_bytes())
+                self.assertEqual((status['state'], status['phase']), ('failed', phase))
+                self.assertTrue((directory / 'coarse-cv.json').is_file())
+                self.assertFalse((directory / 'completed.json').exists())
+
+    def test_scoring_backend_failure_retains_cv_and_leaves_the_holdout_available(self):
+        phase = adaptive_search.timed_model_phase
+        calls = []
+
+        @contextmanager
+        def change_scoring_backend():
+            calls.append(len(calls) + 1)
+            if len(calls) == 2:
+                with patch.object(SequentialBackend, 'effective_n_jobs', lambda self, n_jobs: 2), phase():
+                    yield
+            else:
+                with phase():
+                    yield
+
+        with (patch.object(adaptive_search, 'timed_model_phase', change_scoring_backend),
+              self.assertRaisesRegex(RuntimeError, 'standard sequential joblib backend')):
+            self.run_workflow()
+        folder = self.base / 'run/cv-checkpoints'
+        self.assertEqual(calls, [1, 2])
+        self.assertFalse((folder / 'finalization/scoring-started.json').exists())
+        saved = {p: p.read_bytes() for p in (folder / 'folds').glob('*.json')}
+        self.assertTrue(saved)
+        cv_fits = sum(n < len(self.X) for n, _ in PhaseSurface.fits)
+        with patch.dict(BACKENDS, sequential=ThreadingBackend):
+            result = self.run_workflow(resume=True)
+            self.assertEqual(result['completed']['held_out_accuracy'], 1.)
+            before = (list(PhaseSurface.fits), list(PhaseSurface.predictions))
+            self.assertTrue(self.run_workflow(resume=True)['resumed_completed'])
+        self.assertEqual((PhaseSurface.fits, PhaseSurface.predictions), before)
+        self.assertEqual(sum(n < len(self.X) for n, _ in PhaseSurface.fits), cv_fits)
+        self.assertTrue(all(p.read_bytes() == data for p, data in saved.items()))
+
+    def test_timed_phase_checks_actual_shared_memory_selection_and_kernel_resolver(self):
+        from sklearn.metrics import pairwise
+
+        with (patch.object(SequentialBackend, 'supports_sharedmem', False),
+              parallel_config(require='sharedmem'),
+              self.assertRaisesRegex(RuntimeError, 'verify sequential kernel dispatch'),
+              phase_threads.timed_model_phase()):
+            self.fail('A shared-memory fallback widened the timed backend.')
+        original = pairwise.effective_n_jobs
+        def widen(n_jobs):
+            return 2 if n_jobs == 2 else original(n_jobs)
+
+        with (patch.object(pairwise, 'effective_n_jobs', widen),
+              self.assertRaisesRegex(RuntimeError, 'verify sequential kernel dispatch'),
+              phase_threads.timed_model_phase()):
+            self.fail('The kernel resolver widened a timed phase.')
+        with self.assertRaisesRegex(RuntimeError, 'changed during timed model work'):
+            with patch.object(pairwise, 'effective_n_jobs', original):
+                with phase_threads.timed_model_phase():
+                    pairwise.effective_n_jobs = widen
 
 
 class PhaseCLITests(unittest.TestCase):

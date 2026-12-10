@@ -1,21 +1,28 @@
 """Binary ensemble SVM with signed-margin selection and a final SVC refit."""
 
 from copy import deepcopy
+from inspect import getattr_static
 from numbers import Integral
 from os import PathLike
+from types import FunctionType, MethodType
+import sys
 import warnings
 
 import numpy as np
+from sklearn import base as sklearn_base
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.svm import SVC
 from sklearn.utils.validation import check_is_fitted, validate_data
 
-from dwd.labels import ExactLabelClassifierMixin, comparison_labels
+from dwd.labels import ExactLabelClassifierMixin, comparison_labels, preserve_class_labels
+
+from dwd.preprocessing import normalize_feature_frame
 
 from ._cache import _CacheIdentityError, _cached_base_stage, _runtime_provenance, _RuntimeVerifier
 from ._failure_context import attach_failure_context, failure_context_scope, uses_implementation
-from ._validation import _reject_complex, _same_classes, _validate_training_data
+from ._validation import (_FeatureScoreMixin, _reject_complex, _same_classes,
+                          _validate_training_data)
 from .estimator import (
     IneligibleSelectionError,
     _finite_real,
@@ -27,6 +34,31 @@ from .estimator import (
     _sample_subsets,
     _SAMPLING_SCHEME,
 )
+
+_SVC_TYPE = SVC
+
+
+def _sklearn_svc_method(name, function):
+    """Recognize the sklearn implementation even if a hook preceded this import."""
+    if type(function) is not FunctionType:
+        return False
+    # sklearn decorates fit with _fit_context. An application wrapper can
+    # copy __wrapped__ and __module__ while still executing its own code.
+    if name == "fit" and function.__globals__ is vars(sklearn_base):
+        if function.__code__.co_qualname != "_fit_context.<locals>.decorator.<locals>.wrapper":
+            return False
+        function = next((cell.cell_contents for key, cell in
+                         zip(function.__code__.co_freevars, function.__closure__ or ())
+                         if key == "fit_method"), None)
+        if type(function) is not FunctionType:
+            return False
+    for owner in _SVC_TYPE.__mro__:
+        if name in vars(owner):
+            module = sys.modules.get(owner.__module__)
+            return (module is not None and owner.__module__.startswith("sklearn.svm.")
+                    and function.__globals__ is vars(module)
+                    and function.__code__.co_qualname == f"{owner.__qualname__}.{name}")
+    return False
 
 
 def _batched_scores(model, X, batch_size):
@@ -45,13 +77,55 @@ def _batched_scores(model, X, batch_size):
     return scores
 
 
+def _unsigned_table_error(error, isin, values, classes):
+    if (type(error) not in (TypeError, OverflowError) or type(values) is not np.ndarray
+            or values.dtype.kind != "u"
+            or type(classes) is not np.ndarray or classes.shape != (2,)
+            or classes.dtype.kind != "u" or min(map(int, classes)) <= sys.maxsize):
+        return False
+    # A callback can raise the same error. Recognize the table calculation
+    # called directly by NumPy, with the original subtraction ufunc.
+    call = error.__traceback__.tb_next
+    table = call.tb_next if call is not None else None
+    native = (sys.modules.get("numpy._core._multiarray_umath")
+              or sys.modules.get("numpy.core._multiarray_umath"))
+    if (type(isin).__module__ != "numpy" or getattr(isin, "__name__", None) != "isin"
+            or native is None or np.subtract is not getattr(native, "subtract", None)
+            or table is None or table.tb_next is not None
+            or call.tb_frame.f_code is not getattr(getattr(isin, "__wrapped__", None), "__code__", None)
+            or table.tb_frame.f_globals is not call.tb_frame.f_globals
+            or table.tb_frame.f_code.co_name not in ("_in1d", "_isin")):
+        return False
+    frame = table.tb_frame
+    if type(error) is OverflowError:
+        # The early NumPy 2.0 table uses intp directly after computing this mask.
+        return "out" not in frame.f_code.co_varnames and "basic_mask" in frame.f_locals
+    # Later tables allocate the intp output, then pass the nonnative dtype
+    # to subtract. Reducer and allocator errors occur before this point.
+    return (not classes.dtype.isnative
+            and len(error.args) == 1 and type(error.args[0]) is str
+            and error.args[0].startswith("The `dtype` and `signature` arguments to ufuncs "
+                                         "only select the general DType")
+            and frame.f_locals.get("dtype") is classes.dtype and "out" in frame.f_locals)
+
+
+def _svc_label_membership(isin, values, classes):
+    try:
+        return isin(values, classes)
+    except (TypeError, OverflowError) as error:
+        if not _unsigned_table_error(error, isin, values, classes):
+            raise
+    # Both operands are unsigned. Each comparison is exact even at UINT64_MAX.
+    return (values == classes[0]) | (values == classes[1])
+
+
 def _diagnostics(model):
     """Normalize the diagnostics of one fitted binary SVC."""
     return dict(n_iter=int(model.n_iter_[0]), fit_status=int(model.fit_status_),
                 n_support=np.asarray(model.n_support_, dtype=int).copy())
 
 
-class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
+class EnsembleKernelSVM(_FeatureScoreMixin, ExactLabelClassifierMixin, BaseEstimator):
     """Fit sampled SVCs, select near signed consensus margins, and refit.
 
     One uniform random permutation supplies ``M`` disjoint subsets, each with
@@ -196,6 +270,13 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
             self.degree = 3
         if not hasattr(self, "coef0"):
             self.coef0 = 0.0
+        classes = vars(self).get("classes_")
+        if type(classes) is np.ndarray and classes.dtype.kind == 'O':
+            self.classes_ = preserve_class_labels(classes)
+            if self.classes_ is not classes:
+                self._protect_svc_labels(vars(self).get("final_estimator_"))
+                for learner in vars(self).get("estimators_") or ():
+                    self._protect_svc_labels(learner)
 
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
@@ -263,6 +344,35 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
                    max_iter=self.max_iter, shrinking=self.shrinking,
                    cache_size=self.cache_size, random_state=0)
 
+    @staticmethod
+    def _protect_svc_labels(model):
+        # sklearn's SVC predicts by indexing its own fitted classes. Retain
+        # those observed labels, including for separately returned learners.
+        if type(model) is SVC and type(model.classes_) is np.ndarray and model.classes_.dtype.kind == 'O':
+            model.classes_ = preserve_class_labels(model.classes_)
+        return model
+
+    def _fit_svc(self, model, X, y, classes):
+        fit = model.fit
+        numeric_ids = (classes.dtype.kind == "f" or
+                       classes.dtype.kind == "O" and all(type(label) is int for label in classes))
+        if (numeric_ids
+                and (int(classes[0]) < np.iinfo(int).min or int(classes[-1]) > np.iinfo(int).max)
+                and type(model) is _SVC_TYPE and _SVC_TYPE.__module__.startswith("sklearn.svm.")
+                and type(fit) is MethodType and fit.__self__ is model
+                and _sklearn_svc_method("fit", fit.__func__)
+                and _sklearn_svc_method("_validate_targets", getattr_static(model, "_validate_targets", None))
+                and (model.class_weight is None or
+                     type(model.class_weight) is str and model.class_weight == "balanced")):
+            # Stock SVC fits libsvm on sorted class indices. Supply those
+            # indices directly when sklearn cannot validate the original IDs.
+            original, codes = np.unique(y, return_inverse=True)
+            fitted = fit(X, codes)
+            fitted.classes_ = original[fitted.classes_]
+        else:
+            fitted = fit(X, y)
+        return self._protect_svc_labels(fitted)
+
     def fit(self, X, y):
         """Fit using only the supplied training rows; clear state on failure."""
         self._clear_fit()
@@ -285,7 +395,7 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
             score_sum = np.zeros(len(y), dtype=np.float64)
             for position, indices in enumerate(subsets, 1):
                 context.update(stage="base_fit", base_position=position)
-                model = self._make_estimator(gamma).fit(X[indices], y[indices])
+                model = self._fit_svc(self._make_estimator(gamma), X[indices], y[indices], classes)
                 context["base_fit_calls_completed"] += 1
                 context["stage"] = "base_validation"
                 if not _same_classes(model.classes_, classes):
@@ -430,7 +540,7 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
                     "This candidate cannot fit the final binary SVC. Increase "
                     "sv_selection_ratio or use a different parameter candidate.")
             context["stage"] = "final_fit"
-            final = self._make_estimator(gamma).fit(X[selected], y[selected])
+            final = self._fit_svc(self._make_estimator(gamma), X[selected], y[selected], classes)
             context["final_fit_calls_completed"] = 1
             context["stage"] = "final_validation"
             if not _same_classes(final.classes_, classes):
@@ -438,7 +548,7 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
             context["stage"] = "final_diagnostics"
             final_diagnostics = _diagnostics(final)
             context["stage"] = "finalization"
-            self.classes_ = classes
+            self.classes_ = preserve_class_labels(classes)
             self.gamma_ = gamma
             self.subset_indices_ = subsets
             self.selected_indices_ = selected
@@ -469,6 +579,8 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
         """Return finite final-model scores, positive for classes_[1]."""
         check_is_fitted(self)
         _reject_complex(X, "Features")
+        if type(X) is not np.ndarray:
+            X = normalize_feature_frame(X)
         X = validate_data(self, X, reset=False, accept_sparse=False, dtype=np.float64)
         return _batched_scores(self.final_estimator_, X, self.prediction_batch_size)
 
@@ -476,17 +588,22 @@ class EnsembleKernelSVM(ExactLabelClassifierMixin, BaseEstimator):
         """Return original labels using the final SVC's native tie convention."""
         check_is_fitted(self)
         _reject_complex(X, "Features")
+        if type(X) is not np.ndarray:
+            X = normalize_feature_frame(X)
         X = validate_data(self, X, reset=False, accept_sparse=False, dtype=np.float64)
         size = len(X) if self.prediction_batch_size is None else _positive_integer(
             self.prediction_batch_size, "prediction_batch_size")
-        result = np.empty(len(X), dtype=self.classes_.dtype)
+        result = np.empty_like(self.classes_, shape=len(X))
         # Object comparison preserves the trailing NULs in string class IDs.
         classes = comparison_labels(self.classes_)
         for start in range(0, len(X), size):
             stop = min(start + size, len(X))
             values = np.asarray(self.final_estimator_.predict(X[start:stop]))
             _reject_complex(values, "SVC predicted labels")
-            if values.shape != (stop - start,) or not np.isin(comparison_labels(values), classes).all():
+            if (values.shape != (stop - start,)
+                    or not _svc_label_membership(np.isin, comparison_labels(values), classes).all()):
                 raise ValueError("SVC must return one valid class label per observation.")
             result[start:stop] = values
         return result
+
+    _schema_checked_predict = predict

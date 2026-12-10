@@ -1,4 +1,4 @@
-"""DWD action forwarding, old dependency refusal, and compact/cache metadata."""
+"""DWD action forwarding, saved parameters and compact/cache metadata."""
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,19 +9,14 @@ from ensemble_dwd import EnsembleKernelDWD
 import ensemble_dwd.estimator as module
 
 class LinearActionForwarding(unittest.TestCase):
-    def test_old_dependency_and_old_pickle_parameter(self):
+    def test_default_forwarding_and_old_pickle_parameter(self):
         old = EnsembleKernelDWD()
         del old.linear_action
         self.assertEqual(clone(old).linear_action, 'factor')
-        def old_dependency(**kwargs):
-            if 'linear_action' in kwargs:
-                raise TypeError('unexpected keyword linear_action')
-            return KernGDWD(**kwargs)
-        with patch.object(module, 'KernGDWD', old_dependency):
-            self.assertEqual(EnsembleKernelDWD()._make_estimator({'gamma': .3}).linear_action, 'factor')
-            with self.assertRaises(ImportError) as caught:
-                EnsembleKernelDWD(linear_action='inverse')._make_estimator({'gamma': .3})
-            self.assertIsInstance(caught.exception.__cause__, TypeError)
+        with patch.object(module, 'KernGDWD', wraps=KernGDWD) as constructor:
+            learner = old._make_estimator({'gamma': .3})
+        self.assertEqual(learner.linear_action, 'factor')
+        self.assertEqual(constructor.call_args.kwargs['linear_action'], 'factor')
 
     def test_actual_lean_cache_preserves_policy_and_no_inverse_state(self):
         X = np.array([[0.,1.],[1.,0.],[1.,1.],[2.,0.],[0.,2.],[2.,2.]])

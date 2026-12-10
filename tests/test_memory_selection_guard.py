@@ -34,11 +34,23 @@ FUNCTIONS = (
     (search_support, 'accuracy_evidence'),
     (search_support, 'accuracy_fraction'),
     (search_support, '_fraction_record'),
+    (search_support, '_score_integer'),
+    (search_support, '_score_operand'),
+    (search_support, '_score_ratio'),
+    (search_support, '_score_field_matches'),
+    (search_support, '_score_key'),
+    (search_support, '_standard_score_keys'),
+    (search_support, '_score_mapping'),
+    (search_support, '_fold_equal'),
+    (search_support, '_native_fold_list'),
+    (search_support, '_plain_score_evidence'),
+    (search_support, '_evidence_equal'),
     (search_support, 'exact_accuracy_available'),
     (search_support, 'score_token'),
     (search_support, 'token_value'),
     (search_support, 'comparable_tokens'),
     (search_support, 'equal_score_tokens'),
+    (search_support, 'score_within_tolerance'),
     (search_support, 'score_nonimproving'),
     (search_support, 'apply_accuracy_evidence'),
     (search_support, 'score_ranks'),
@@ -120,12 +132,53 @@ def test_accuracy_aggregation_constant_mutation_is_refused(module, initialized_g
     (tune_mnist, 'fully_valid_candidate_mask'), (tune_mnist, 'ranked_valid_indices'),
     (search_support, 'accuracy_evidence'), (search_support, 'Fraction'),
     (checkpoint, 'score_value'), (search_support, 'score_token'),
-    (checkpoint, 'apply_accuracy_evidence'), (checkpoint, 'score_ranks'),
+    (checkpoint, 'apply_accuracy_evidence'), (checkpoint, 'score_ranks'), (search_support, 'getattr_static'),
+    (search_support, 'Mapping'), (search_support, 'MappingProxyType'), (search_support, 'UserList'),
+    (search_support, 'get_referents'), (search_support, 'Counter'), (search_support, 'OrderedDict'),
+    (search_support, '_plain_score_evidence'), (search_support, '_standard_score_keys'),
 ], ids=['tune-np', 'tune-re', 'tune-score', 'tune-mask', 'tune-rank',
         'support-evidence', 'support-Fraction', 'checkpoint-score', 'support-token',
-        'checkpoint-evidence', 'checkpoint-ranks'])
+        'checkpoint-evidence', 'checkpoint-ranks', 'support-getattr-static',
+        'support-mapping', 'support-proxy-type', 'support-user-list',
+        'support-get-referents', 'support-counter', 'support-ordered-dict', 'support-plain-score-evidence',
+        'support-standard-score-keys'])
 def test_bound_global_alias_change_is_refused(module, name, initialized_guard, monkeypatch):
     monkeypatch.setattr(module, name, object())
+    with pytest.raises(checkpoint.CheckpointError, match='changed in memory'):
+        checkpoint.check_selection_state()
+
+
+def test_local_class_construction_bindings_are_checked(initialized_guard, monkeypatch):
+    with pytest.raises(checkpoint.CheckpointError, match='changed in memory'):
+        with monkeypatch.context() as scoped:
+            scoped.setitem(search_support._evidence_equal.__builtins__, '__build_class__', object())
+            checkpoint.check_selection_state()
+    monkeypatch.setattr(search_support, '__name__', 'different_module')
+    with pytest.raises(checkpoint.CheckpointError, match='changed in memory'):
+        checkpoint.check_selection_state()
+
+
+@pytest.mark.parametrize('path', [
+    ('CheckedKey', '__hash__'), ('CheckedKey', '__eq__'), ('FoldReference', '__eq__'),
+    ('FoldSequence', '__eq__'), ('ReceiptKey', '__hash__'), ('ReceiptKey', '__eq__'), ('check_value',),
+], ids='.'.join)
+def test_nested_comparison_code_is_verified_before_initialization(
+        path, uninitialized_guard, monkeypatch):
+    function = search_support._evidence_equal
+    outer = function.__code__
+
+    def changed(*args):
+        return False
+
+    def replace_nested(code, names):
+        if not names:
+            return changed.__code__
+        target, = (c for c in code.co_consts if type(c) is CodeType and c.co_name == names[0])
+        replacement = replace_nested(target, names[1:])
+        return code.replace(co_consts=tuple(replacement if c is target else c for c in code.co_consts))
+
+    monkeypatch.setattr(function, '__code__', replace_nested(outer, path))
+    assert function.__code__.co_code == outer.co_code
     with pytest.raises(checkpoint.CheckpointError, match='changed in memory'):
         checkpoint.check_selection_state()
 
@@ -133,9 +186,14 @@ def test_bound_global_alias_change_is_refused(module, name, initialized_guard, m
 @pytest.mark.parametrize('owner,name', [
     (np, 'ma'), (np.ma, 'asarray'), (np, 'nan'), (np, 'isfinite'),
     (np, 'flatnonzero'), (np, 'asarray'), (tune_mnist.re, 'fullmatch'),
-    (np, 'std'), (np, 'int32'),
+    (np, 'std'), (np, 'int32'), (np, 'integer'), (np, 'inexact'), (np, 'generic'), (np, 'ndarray'),
+    (np, 'memmap'),
+    (np.ma, 'MaskedArray'), (np, 'str_'), (checkpoint.Mapping, '__eq__'),
+    (checkpoint.Counter, '__eq__'), (checkpoint.Counter, '__ne__'),
 ], ids=['np-ma', 'ma-asarray', 'np-nan', 'np-isfinite', 'np-flatnonzero',
-        'np-asarray', 're-fullmatch', 'np-std', 'np-int32'])
+        'np-asarray', 're-fullmatch', 'np-std', 'np-int32', 'np-integer', 'np-inexact', 'np-generic',
+        'np-ndarray', 'np-memmap', 'ma-masked-array', 'np-str', 'mapping-equality',
+        'counter-equality', 'counter-inequality'])
 def test_direct_dependency_attribute_rebinding_is_refused(owner, name, initialized_guard, monkeypatch):
     monkeypatch.setattr(owner, name, object())
     with pytest.raises(checkpoint.CheckpointError, match='changed in memory'):
@@ -146,19 +204,21 @@ def test_direct_dependency_attribute_rebinding_is_refused(owner, name, initializ
     (adaptive_search, 'fully_valid_candidate_mask'),
     (adaptive_search, 'ranked_valid_indices'),
     (adaptive_search, 'score_value'),
+    (adaptive_search, 'exact_accuracy_available'),
     (adaptive_search, 'score_token'),
     (adaptive_search, 'token_value'),
     (adaptive_search, 'comparable_tokens'),
     (adaptive_search, 'equal_score_tokens'),
+    (adaptive_search, 'score_within_tolerance'),
     (adaptive_search, 'score_nonimproving'),
     (ratio_refinement, 'score_token'),
     (ratio_refinement, 'comparable_tokens'),
     (numerical_confirmation, 'score_value'),
     (numerical_confirmation, 'exact_accuracy_available'),
     (numerical_confirmation, 'score_ranks'),
-], ids=['adaptive-mask', 'adaptive-rank', 'adaptive-score',
+], ids=['adaptive-mask', 'adaptive-rank', 'adaptive-score', 'adaptive-exact',
         'adaptive-token', 'adaptive-token-value', 'adaptive-comparable',
-        'adaptive-equal', 'adaptive-nonimproving', 'ratio-token', 'ratio-comparable',
+        'adaptive-equal', 'adaptive-within-tolerance', 'adaptive-nonimproving', 'ratio-token', 'ratio-comparable',
         'confirmation-score', 'confirmation-exact', 'confirmation-ranks'])
 def test_consumer_alias_change_is_refused(module, name, initialized_guard, monkeypatch):
     monkeypatch.setattr(module, name, object())
@@ -166,7 +226,8 @@ def test_consumer_alias_change_is_refused(module, name, initialized_guard, monke
         checkpoint.check_selection_state()
 
 
-@pytest.mark.parametrize('module,name', [(tune_mnist, 'sorted'), (search_support, 'sum')])
+@pytest.mark.parametrize('module,name', [(tune_mnist, 'sorted'), (search_support, 'sum'),
+                                         (search_support, 'id'), (search_support, 'hash')])
 def test_global_shadow_of_used_builtin_is_refused(module, name, initialized_guard, monkeypatch):
     monkeypatch.setattr(module, name, object(), raising=False)
     with pytest.raises(checkpoint.CheckpointError, match='changed in memory'):
@@ -206,7 +267,7 @@ def test_initialization_compiles_without_executing_then_caches(uninitialized_gua
         assert mode == 'exec'
         assert args == ()
         assert kwargs == {'dont_inherit': True, 'optimize': sys.flags.optimize}
-    assert len(evidence) == len(FUNCTIONS) == 14
+    assert len(evidence) == len(FUNCTIONS)
     assert {entry[3] for entry in evidence} == {name for _, name in FUNCTIONS}
     assert all(len(entry[1]) == 64 for entry in evidence)
 
@@ -258,6 +319,7 @@ import search_support
 mode = sys.argv[2]
 function = (tune_mnist.ranked_valid_indices if mode == 'selector-code'
             else search_support.token_value if mode == 'token-code'
+            else search_support._score_mapping if mode == 'mapping-code'
             else search_support.score_value)
 filename = function.__code__.co_filename
 if mode.endswith('code'):
@@ -272,6 +334,8 @@ elif mode == 'kwdefaults':
     function.__kwdefaults__['exact'] = False
 elif mode == 'support-constant':
     search_support.ACCURACY_AGGREGATION = 'changed-before-initialization'
+elif mode == 'proxy-reader':
+    search_support.get_referents = lambda proxy: []
 import cv_checkpoint
 if mode == 'checkpoint-constant':
     cv_checkpoint.ACCURACY_AGGREGATION = 'changed-before-initialization'
@@ -288,8 +352,9 @@ print(json.dumps({'outcome': outcome, 'message': message,
 '''
 
 
-@pytest.mark.parametrize('mode', ['selector-code', 'support-code', 'token-code', 'defaults', 'kwdefaults',
-                                 'support-constant', 'checkpoint-constant'])
+@pytest.mark.parametrize('mode', ['selector-code', 'support-code', 'token-code', 'mapping-code',
+                                 'defaults', 'kwdefaults', 'support-constant', 'checkpoint-constant',
+                                 'proxy-reader'])
 def test_preinitialization_mutation_is_refused_in_owned_copy(mode, tmp_path):
     import dwd
     import ensemble_dwd

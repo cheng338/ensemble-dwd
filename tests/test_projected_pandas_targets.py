@@ -5,9 +5,9 @@ from itertools import combinations
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.utils.multiclass import check_classification_targets
 
 from dwd.kern_md import KernMD
+from dwd.label_reporting import snapshot_classification_target
 from ensemble_dwd import EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier
 
 
@@ -65,8 +65,8 @@ def test_float_training_labels_require_exact_discrete_values(cls, dtype, project
 
 
 @pytest.mark.parametrize("cls", [EnsembleKernelDWD, EnsembleKernelSVM, OvOClassifier])
-@pytest.mark.parametrize("projected", [False, True], ids=["array", "series"])
-def test_float_training_labels_outside_native_integer_range(cls, projected):
+@pytest.mark.parametrize("carrier", ["array", "series", "fit_snapshot"])
+def test_float_training_labels_outside_native_integer_range(cls, carrier):
     X = np.tile([[-1.], [1.]], (8, 1))
     model = (OvOClassifier(KernMD()) if cls is OvOClassifier else
              cls(M=1, theta=1., sv_selection_ratio=1., random_state=0))
@@ -81,22 +81,14 @@ def test_float_training_labels_outside_native_integer_range(cls, projected):
     for pair in ((high, np.nextafter(high, np.longdouble(np.inf))), (-1, above_signed)):
         values = np.tile(np.asarray(pair, dtype=dtype), 8).astype(dtype)
         ids = list(map(int, pair))
-        # Explicit projections already expose exact Python integers here.
-        # Raw arrays keep the available sklearn support for their float dtype.
-        reference = np.array(ids * 8, dtype=object) if projected else values
-        target = Labels(np.zeros(len(X))) if projected else values
-        with np.errstate(invalid="ignore"):
-            try:
-                check_classification_targets(reference)
-            except ValueError as error:
-                with pytest.raises(ValueError) as actual:
-                    model.fit(X, target)
-                assert str(actual.value) == str(error)
-            else:
-                model.fit(X, target)
-                assert list(map(int, model.classes_)) == ids
-                assert list(map(int, model.predict(X))) == ids * 8
-                assert model.score(X, target) == 1.
+        target = values if carrier == "array" else Labels(np.zeros(len(X)))
+        with np.errstate(all="raise"):
+            if carrier == "fit_snapshot":
+                target = snapshot_classification_target(target, mode="fit")
+            model.fit(X, target)
+            assert list(map(int, model.classes_)) == ids
+            assert list(map(int, model.predict(X))) == ids * 8
+            assert model.score(X, target) == 1.
 
 
 def test_ovo_scores_adjacent_bare_sparse_ids_without_the_training_fill():

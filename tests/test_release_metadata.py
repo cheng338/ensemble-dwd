@@ -5,6 +5,7 @@ import tomllib
 import unittest
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 import dwd
 import ensemble_dwd
@@ -14,6 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseMetadataTests(unittest.TestCase):
+    def test_flit_build_requirement_is_open_above_the_minimum(self):
+        metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        requirements = [Requirement(value) for value in metadata["build-system"]["requires"]]
+        flit = [req for req in requirements if canonicalize_name(req.name) == "flit-core"]
+        self.assertEqual(flit, [Requirement("flit_core>=3.9,!=4.0.0,!=4.0.1")])
+
     def test_threadpoolctl_floor_is_a_direct_runtime_requirement(self):
         metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn("threadpoolctl>=3.7.0", metadata["project"]["dependencies"])
@@ -33,7 +40,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         dependencies = [value for value in metadata["project"]["dependencies"]
                         if value.startswith("dwd")]
-        self.assertEqual(dependencies, ["dwd>=2.0.3.dev3,<2.1"])
+        self.assertEqual(dependencies, ["dwd>=2.0.3.dev13"])
         self.assertTrue(Requirement(dependencies[0]).specifier.contains(
             dwd.__version__, prereleases=True))
         citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")

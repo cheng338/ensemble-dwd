@@ -23,16 +23,17 @@ def test_selected_helpers_have_complete_finite_dependency_bindings(uninitialized
     checkpoint.check_selection_state()
     states, bindings, attributes, missing_globals, _ = checkpoint._SELECTION_STATE
     names = {name for _, name in FUNCTIONS}
-    assert len(states) == len(names) == 14
+    assert len(states) == len(names)
     assert {(module, name) for module, name, _, _ in states} == set(FUNCTIONS)
     evidence = checkpoint._SELECTION_COMPILE_EVIDENCE
-    assert len(evidence) == 14 and {row[-1] for row in evidence} == names
+    assert len(evidence) == len(names) and {row[-1] for row in evidence} == names
     binding_map = {(id(mapping), key): value for mapping, key, value in bindings}
     missing = {(id(mapping), key) for mapping, key in missing_globals}
     attribute_map = {(id(owner), key): value for owner, key, value in attributes}
     compiled, declarations, digests, source_builtins = {}, {}, {}, {}
-    imports = {'np', 're', 'Fraction'}
-    constants = {'ACCURACY_AGGREGATION'}
+    imports = {'np', 're', 'Fraction', 'getattr_static', 'get_referents', 'Mapping',
+               'MappingProxyType', 'UserList', 'OrderedDict', 'Counter'}
+    constants = {'ACCURACY_AGGREGATION', '__name__'}
     expected_attributes = {}
     for module, name, function, code in states:
         assert function is getattr(module, name) and function.__code__ is code
@@ -56,8 +57,11 @@ def test_selected_helpers_have_complete_finite_dependency_bindings(uninitialized
         reads, pending = set(), [compiled[key][name]]
         while pending:
             selected = pending.pop()
-            reads.update(instruction.argval for instruction in dis.Bytecode(selected)
-                         if instruction.opname in ('LOAD_GLOBAL', 'LOAD_NAME'))
+            for instruction in dis.Bytecode(selected):
+                if instruction.opname in ('LOAD_GLOBAL', 'LOAD_NAME'):
+                    reads.add(instruction.argval)
+                elif instruction.opname == 'LOAD_BUILD_CLASS':
+                    assert binding_map[(id(function.__builtins__), '__build_class__')] is builtins.__build_class__
             pending.extend(value for value in selected.co_consts if isinstance(value, CodeType))
         builtin_reads = reads - names - imports - constants
         source_builtins.setdefault(module, set()).update(builtin_reads)
@@ -184,7 +188,7 @@ def test_selected_source_declaration_is_checked_before_bytecode(copied_policy, m
                 checkpoint.check_selection_state()
     if edit is None:
         assert set(compiled_modules) == {'tune_mnist.py', 'search_support.py'}
-        assert len(checkpoint._SELECTION_COMPILE_EVIDENCE) == 14
+        assert len(checkpoint._SELECTION_COMPILE_EVIDENCE) == len(FUNCTIONS)
         assert checkpoint._SELECTION_STATE is not None
     else:
         assert compiled_modules == []

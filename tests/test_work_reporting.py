@@ -187,8 +187,15 @@ class WorkSummaryTests(unittest.TestCase):
 
 
 class SearchSummaryAttachmentTests(unittest.TestCase):
-    def test_public_single_seed_timer_includes_all_private_search_work(self):
+    def active_store(self):
         store = object.__new__(checkpoint.CheckpointedCV)
+        store.estimator = DummyClassifier(random_state=42)
+        store.provenance = {}
+        store._active = Mock()
+        return store
+
+    def test_public_single_seed_timer_includes_all_private_search_work(self):
+        store = self.active_store()
         store.cv_seeds, store.identity = None, None
         work = summarize_records([(receipt(), False)])
         expected = SimpleNamespace(work_summary_=work,
@@ -204,7 +211,7 @@ class SearchSummaryAttachmentTests(unittest.TestCase):
         store._search_single_seed.assert_called_once_with({'offset': [0.]}, stage='example')
 
     def test_missing_auxiliary_summary_does_not_block_single_seed_result(self):
-        store = object.__new__(checkpoint.CheckpointedCV)
+        store = self.active_store()
         store.cv_seeds, store.identity = None, None
         expected = SimpleNamespace(work_summary_=None, cv_results_={'mean_test_score': [1.]},
                                    checkpoint_summary_={'work_summary': None})
@@ -213,11 +220,10 @@ class SearchSummaryAttachmentTests(unittest.TestCase):
         self.assertEqual(expected.cv_results_['mean_test_score'], [1.])
 
     def test_public_multiseed_timer_starts_before_checks_and_preserves_legacy_start(self):
-        store = object.__new__(checkpoint.CheckpointedCV)
+        store = self.active_store()
         store.cv_seeds, store.seed_parameter = (7, 13), 'random_state'
         store.identity = {'seed_policy': store._seed_policy()}
-        store._active = Mock()
-        store.estimator = DummyClassifier(random_state=42)
+        store._frozen_template = False
         work = summarize_records([(receipt(), False)])
         raw = SimpleNamespace(work_summary_=work,
                               checkpoint_summary_={'wall_seconds': 4., 'work_summary': work})

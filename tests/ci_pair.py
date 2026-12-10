@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 
-DWD_REQUIREMENT = 'dwd>=2.0.3.dev3,<2.1'
+DWD_REQUIREMENT = 'dwd>=2.0.3.dev13'
 
 
 def extract(source, sdist_dir, destination, dwd_source):
@@ -70,9 +70,9 @@ def check_metadata(raw, readme, dwd_version, label):
     if len(dwd) != 1 or dwd[0] != expected:
         raise RuntimeError(f'{label}: expected exactly one unconditional {DWD_REQUIREMENT}')
     # CI selects a specific wheel by source commit. An explicit development
-    # build is eligible if its version lies inside the same interval.
+    # build is eligible if its version meets the declared minimum.
     if not expected.specifier.contains(dwd_version, prereleases=True):
-        raise RuntimeError(f'{label}: paired DWD {dwd_version} is outside {DWD_REQUIREMENT}')
+        raise RuntimeError(f'{label}: paired DWD {dwd_version} does not satisfy {DWD_REQUIREMENT}')
     return metadata['Version']
 
 

@@ -1,4 +1,4 @@
-"""Bounded, training-only adaptive grids with durable fixed-fold evaluation.
+"""Bounded, training-only adaptive grids with optional fixed-fold checkpoints.
 
 Completed candidates are reused within one run. The original search retains its
 estimator and numerical controls. Optional numerical confirmation uses a separate
@@ -7,6 +7,7 @@ A plateau is a search stopping decision, not a certificate of optimal parameters
 """
 from dataclasses import asdict, dataclass
 from copy import deepcopy
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 import hashlib
 import math
@@ -17,24 +18,37 @@ from numbers import Integral, Real
 from pathlib import Path
 from time import perf_counter
 
+import checkpoint_admission
+import checkpoint_pipeline_cache
 import numpy as np
-from joblib import hash as parameter_hash, parallel_config
-from sklearn.base import clone
+from joblib import parallel_config
+from planner_choices import GridChoiceReferences, fresh_planning, parameter_hash, positive_binary64
+from sklearn.base import BaseEstimator, clone
+from sklearn.frozen import FrozenEstimator
 from sklearn.model_selection import ParameterGrid
+from sklearn.utils import indexable
+from sklearn.utils.validation import _num_samples, check_consistent_length
 from threadpoolctl import threadpool_limits
-from dwd.label_reporting import has_sparse_text_domain
-from cv_checkpoint import (CheckpointedCV, validate_cv_seeds, validate_seed,
-                           validate_seed_parameters, check_selection_state)
+from checkpoint_frozen import (FrozenCheckpointError, check_fitted_aliases, check_setter_routes,
+                               publish_frozen_outputs, supplies_estimator)
+from cv_checkpoint import (CheckpointError, CheckpointedCV, _Lease, _check_legacy_rng_fit, _check_pipeline_cache, _digest, _frozen_alias_identity,
+                           _snapshot_inputs, _stable, check_parameter_transport,
+                           validate_cv_seeds, validate_seed, validate_seed_parameters, check_selection_state,
+                           _adaptive_selection_scope, diagnostics)
 
-from search_support import (_io_path, _resolved_public_path, bare_parameters, data_fingerprint,
+from search_support import (_io_path, _resolved_public_path, bare_parameters, checkpoint_feature_dtype_status,
+                            checkpoint_data_fingerprint as data_fingerprint,
+                            check_feature_order, feature_view, normalize_plain_frame, own_held_out_data,
+                            pandas_feature_dtypes,
+                            predict_adaptive_result,
                             exception_details, exception_message, parameter_snapshot,
                             NoFullyEligibleCandidateError, record_failure, write_failure_json,
                             write_json_atomic)
 from tune_mnist import fully_valid_candidate_mask, ranked_valid_indices
-from search_support import (score_value, score_token, token_value, comparable_tokens, equal_score_tokens,
+from search_support import (copy_search_record, score_value, score_token, token_value, comparable_tokens, equal_score_tokens,
                             exact_accuracy_available)
-from search_support import score_nonimproving
-from search_support import label_accuracy_score as accuracy_score, preserve_text_sequence
+from search_support import score_nonimproving, score_within_tolerance
+from search_support import label_accuracy_score as accuracy_score
 from ratio_refinement import (RatioRefinementConfig, next_ratio_stage,
                               validate_ratio_grid)
 from numerical_confirmation import (NumericalConfirmationConfig, validate_confirmation,
@@ -46,10 +60,12 @@ from evaluation_reporting import (aggregate_eligibility, classification_report, 
 from stage_reporting import (candidate_budget, grid_proposal, publish_report,
                              safe_report, warn_reporting_failure, workload_plan)
 from near_coordinates import disclose
-from phase_threads import (clone_final_model, clone_risk_paths, configure_final_model,
+from phase_threads import (clone_risk_paths, configure_final_model,
+                           clone_final_model as clone_ordinary_final_model,
+                           _noncheckpoint_preflight_final_native_threads, _noncheckpoint_final_fit_threads,
                            final_fit_threads, final_thread_policy_sha256,
                            timed_model_phase, validate_timed_native_threads, preflight_final_native_threads)
-from final_recovery import (assert_normal_final_allowed, publish_final_handoff,
+from final_recovery import (assert_normal_final_allowed, clone_selected_final_model as clone_final_model, publish_final_handoff,
                             reserve_normal_scoring)
 
 
@@ -95,21 +111,121 @@ class AdaptiveSearchConfig:
         return (self.prefix + self.regularization, self.prefix + 'gamma')
 
 
-def _initial_grid(grid, config):
+def _materialize_grid(grid):
     if not isinstance(grid, dict):
         raise ValueError('The initial adaptive grid must be one parameter dictionary.')
-    result = {name: list(values) for name, values in grid.items()}
+    return {name: list(values) for name, values in grid.items()}
+
+
+def _plain_choices(values):
+    # Exact one-dimensional arrays with a builtin dtype expose the same
+    # elements to structural inspection and ordinary iteration.
+    return type(values) in (list, tuple, range) or (
+        type(values) is np.ndarray and values.ndim == 1 and values.dtype.isbuiltin == 1)
+
+
+def _normalize_initial_grid(result, config):
     # Let sklearn validate empty lists and unsupported grid shapes before work.
     ParameterGrid(result)
     for name in config.axes:
         if name not in result:
             raise ValueError(f'The initial grid must contain {name}.')
-        values = result[name]
-        if any(isinstance(value, (bool, np.bool_)) or not isinstance(value, Real)
-               or not math.isfinite(value) or value <= 0 for value in values):
-            raise ValueError(f'{name} values must be finite positive numbers.')
-        result[name] = sorted(set(float(value) for value in values))
+        choices = {}
+        for value in result[name]:
+            cls = type(value)
+            dtype = np.generic.dtype.__get__(value) if isinstance(value, np.generic) else None
+            if cls not in (int, float) and not (dtype is not None and cls is dtype.type and dtype.kind in 'iuf'):
+                raise ValueError(f'{name} requires Python or NumPy integer or floating-point scalars.')
+            coordinate = positive_binary64(value)
+            previous = choices.setdefault(coordinate, value)
+            if type(previous) is not cls:
+                raise ValueError(f'{name} has multiple scalar types at coordinate {coordinate!r}. '
+                                 'Use one type per coordinate or run the grids separately.')
+        result[name] = [choices[key] for key in sorted(choices)]
     return result
+
+
+def _supplied_coefficients(grid, axes):
+    # Geometry uses binary64. At a supplied coordinate, every estimator
+    # receives the original scalar, including when revisiting another slice.
+    return {axis: {float(v): v for v in grid[axis]} for axis in axes}
+
+
+def _bind_coefficients(parameters, supplied):
+    for axis, choices in supplied.items():
+        if axis in parameters:
+            coordinate = float(parameters[axis])
+            parameters[axis] = choices.get(coordinate, coordinate)
+    return parameters
+
+
+def _coefficient_types(grid, axes):
+    # The NumPy scalar class can differ even when storage and pickle agree.
+    return {axis: [type(v).__module__ + '.' + type(v).__qualname__ for v in grid[axis]]
+            for axis in axes if any(type(v) is not float for v in grid[axis])}
+
+
+def _initial_grid(grid, config):
+    return _normalize_initial_grid(_materialize_grid(grid), config)
+
+
+def _admit_initial_grid(pipeline, grid, settings):
+    scores = checkpoint_admission.check_frozen_policy(pipeline, grid)
+    checkpoint_admission.check_guarded_provenance(pipeline, settings, grid=grid)
+    return scores
+
+
+def _check_choice_hashes(name, choices, identities):
+    if len(choices) < 2 or all(type(value) in (str, int, float, bool, bytes, type(None)) for value in choices):
+        return
+    by_hash = {}
+    for choice, identity in zip(choices, identities):
+        # A reducer can discard either constructor settings or fitted state.
+        # Compare scientific identities only when the planner's keys collide.
+        key = parameter_hash({name: choice})
+        first = by_hash.setdefault(key, identity)
+        if first is not identity and _stable(first) != _stable(identity):
+            raise CheckpointError(f'Adaptive choices for {name!r} have different constructor settings or '
+                                  'fitted states but the same joblib hash. Evaluate them in separate runs '
+                                  'or use choices with distinct hashes.')
+
+
+def _own_frozen_grid(pipeline, grid, *, seed_parameter=None):
+    """Bind pretrained inputs before replay without expanding the candidate grid."""
+    template = _snapshot_inputs(pipeline)
+    owned = _snapshot_inputs(grid)
+    if template is pipeline and owned is grid:
+        for name, choices in grid.items():
+            _check_choice_hashes(name, choices, choices)
+        return pipeline, grid, grid
+    owned = dict(owned)
+    provenance = dict(owned)
+    for name, values in owned.items():
+        if name.rsplit('__', 1)[-1] == 'estimator':
+            choices, identities = list(values), list(values)
+            for i, raw in enumerate(grid[name]):
+                if not isinstance(raw, BaseEstimator) or isinstance(raw, FrozenEstimator):
+                    continue
+                # Capture the original fitted graph before replacing nested
+                # wrappers. Keep the choice bare so a trainable parent can fit it.
+                try:
+                    frozen = _snapshot_inputs(FrozenEstimator(raw))
+                except CheckpointError:
+                    # An ordinary estimator can be a valid choice. An actual
+                    # frozen setter checks its new child before dispatching a fit.
+                    continue
+                choices[i], identities[i] = frozen.estimator, frozen
+            owned[name], provenance[name] = choices, identities
+        _check_choice_hashes(name, owned[name], provenance[name])
+    try:
+        # Expanded CV draws pass a seed through the same configured setter.
+        # Qualify it before a completed adaptive run can return.
+        routes = owned if seed_parameter is None else {**owned, seed_parameter: [0]}
+        check_setter_routes(template, routes)
+        check_fitted_aliases([template], *provenance.values(), replaced=tuple(grid.items()))
+    except FrozenCheckpointError as exc:
+        raise CheckpointError(str(exc)) from exc
+    return template, owned, provenance
 
 
 def _results(rows, n_folds):
@@ -183,6 +299,7 @@ def _outside(values, side):
 
 
 def _neighbors(value, values):
+    value = float(value)
     ordered = sorted(values)
     position = ordered.index(value)
     result = [value]
@@ -241,6 +358,7 @@ def _conditional_values(results, anchor, axis):
 
 
 def _adjacent(value, values):
+    value = float(value)
     lower = [point for point in values if point < value]
     upper = [point for point in values if point > value]
     return max(lower) if lower else None, min(upper) if upper else None
@@ -275,7 +393,7 @@ def _rounded_geometric_midpoint(lower, upper):
 
 
 def _midpoint(first, second):
-    lower, upper = sorted((first, second))
+    lower, upper = sorted((float(first), float(second)))
     value = math.exp((math.log(lower) + math.log(upper)) / 2.)
     if lower < value < upper:
         return value
@@ -307,9 +425,10 @@ def _bracket(results, anchor, config):
         lower, upper = _adjacent(anchor[axis], conditional)
         lower_valid = lower is not None and bool(valid[conditional[lower]])
         upper_valid = upper is not None and bool(valid[conditional[upper]])
+        coordinate = float(anchor[axis])
         narrow = (lower_valid and upper_valid
-                  and anchor[axis] / lower <= config.bracket_factor * (1 + 1e-14)
-                  and upper / anchor[axis] <= config.bracket_factor * (1 + 1e-14))
+                  and coordinate / lower <= config.bracket_factor * (1 + 1e-14)
+                  and upper / coordinate <= config.bracket_factor * (1 + 1e-14))
         details[axis] = {'lower': lower, 'upper': upper, 'lower_valid': lower_valid,
                          'upper_valid': upper_valid, 'within_factor': bool(narrow)}
     return all(item['within_factor'] for item in details.values()), details
@@ -318,7 +437,7 @@ def _bracket(results, anchor, config):
 def _in_region(parameters, region, config):
     return (region is not None
             and parameter_hash(_context(parameters, config.axes)) == region['context']
-            and all(lower <= parameters[axis] <= upper
+            and all(lower <= float(parameters[axis]) <= upper
                     for axis, (lower, upper) in region['bounds'].items()))
 
 
@@ -347,7 +466,7 @@ def _full_strip_certificates(results, anchors, records, stages, leader, best, co
                           and stage['leader_key'] == parameter_hash(leader)
                           for item in stage['levels'] if item['axis'] == axis and item['side'] == side]
                 levels = levels[-config.plateau_rounds:]
-                if (len(levels) < config.plateau_rounds or levels[-1][1]['to'] != anchor[axis]
+                if (len(levels) < config.plateau_rounds or levels[-1][1]['to'] != float(anchor[axis])
                         or any(left[1]['to'] != right[1]['from'] for left, right in zip(levels, levels[1:]))):
                     continue
                 start, end = levels[0][1]['from'], levels[-1][1]['to']
@@ -412,6 +531,19 @@ def _conditional_repairs(results, anchors, axes, config, certificates=()):
     return issues, waivers
 
 
+def _copy_policy_state(state):
+    """Retain array choices only in the fields that describe actual candidates."""
+    if state is None:
+        return {}
+    pending = state.get('pending') or {}
+    parameters = [state.get('best_parameters'), pending.get('candidates')]
+    for issues in (state.get('boundary_issues', ()), pending.get('outward_probes', ())):
+        for issue in issues:
+            parameters.extend((issue.get('parameters'), issue.get('candidate')))
+    parameters.extend(item.get('conditional_parameters') for item in state.get('boundary_plateau_evidence', ()))
+    return copy_search_record(state, parameter_records=parameters)
+
+
 def next_search_stage(results, initial_grid, config, state=None):
     """Pure, bounded training-only policy over completed candidate evidence.
 
@@ -422,6 +554,7 @@ def next_search_stage(results, initial_grid, config, state=None):
     waives the canonical winner's bilateral bracket or invalid/missing evidence.
     """
     grid = _initial_grid(initial_grid, config)
+    supplied = _supplied_coefficients(grid, config.axes)
     # Build each conditional index once; a flat surface can have many ties.
     indexes = {axis: {} for axis in config.axes}
     for row, parameters in enumerate(results['params']):
@@ -429,11 +562,11 @@ def next_search_stage(results, initial_grid, config, state=None):
             signature = parameter_hash(_context(parameters, (axis,)))
             indexes[axis].setdefault(signature, {})[float(parameters[axis])] = row
     results = {**results, '_conditional_indexes': indexes}
-    state = deepcopy({} if state is None else state)
+    state = _copy_policy_state(state)
     if state.get('schema_version', 1) != 1:
         raise ValueError('Unsupported search policy state schema.')
     state['schema_version'] = 1
-    identity = parameter_hash((asdict(config), grid))
+    identity = parameter_hash((asdict(config), grid, _coefficient_types(grid, config.axes)))
     if state.get('identity', identity) != identity:
         raise ValueError('Search policy state belongs to different settings or initial grid.')
     state.setdefault('identity', identity)
@@ -464,6 +597,8 @@ def next_search_stage(results, initial_grid, config, state=None):
 
     pending = state.get('pending')
     if pending:
+        for parameters in pending['candidates']:
+            _bind_coefficients(parameters, supplied)
         missing = [p for p in pending['candidates'] if parameter_hash(p) not in seen]
         if missing:
             return {'state': state, 'phase': pending['label'], 'candidates': missing, 'review': None}
@@ -507,6 +642,9 @@ def next_search_stage(results, initial_grid, config, state=None):
     state['observed_evidence'] = _evidence(records)
 
     def schedule(grids, kind):
+        grids = [grids] if isinstance(grids, dict) else grids
+        grids = [{**proposal, **{axis: [choices.get(x, x) for x in map(float, proposal[axis])]
+                                 for axis, choices in supplied.items()}} for proposal in grids]
         candidates = _new_candidates(grids, seen, config.max_candidates - len(records))
 
         def reported(answer):
@@ -544,10 +682,12 @@ def next_search_stage(results, initial_grid, config, state=None):
         state['pending'] = {'kind': kind, 'label': label, 'candidates': candidates,
                             'baseline_keys': sorted(records), 'baseline_evidence': _evidence(records),
                             'baseline_best': best, 'baseline_score_token': best_token,
-                            'region': deepcopy(state.get('stability_region')),
-                            'outward_probes': [deepcopy(item) for item in state.get('boundary_issues', [])
-                                               if kind == 'expansion' and item['issue'] == 'winning_boundary'
-                                               and item['candidate'] is not None],
+                            'region': copy_search_record(state.get('stability_region')),
+                            'outward_probes': [
+                                copy_search_record(item, parameter_records=(item['parameters'], item['candidate']))
+                                for item in state.get('boundary_issues', [])
+                                if kind == 'expansion' and item['issue'] == 'winning_boundary'
+                                and item['candidate'] is not None],
                             'outward_levels': []}
         if kind == 'expansion':
             for axis in config.axes:
@@ -556,8 +696,8 @@ def next_search_stage(results, initial_grid, config, state=None):
                               if item['axis'] == axis and item['side'] == side]
                     if probes:
                         state['pending']['outward_levels'].append({'axis': axis, 'side': side,
-                            'from': select(p[axis] for p in results['params']),
-                            'to': select(item['candidate'][axis] for item in probes)})
+                            'from': select(float(p[axis]) for p in results['params']),
+                            'to': select(float(item['candidate'][axis]) for item in probes)})
         state['last_reason'] = kind
         return reported({'state': state, 'phase': label, 'candidates': candidates, 'review': None})
 
@@ -568,13 +708,16 @@ def next_search_stage(results, initial_grid, config, state=None):
     axes = {axis: sorted({float(p[axis]) for p in results['params']}) for axis in config.axes}
     fixed = {name: values for name, values in grid.items() if name not in config.axes}
     tied = [results['params'][int(index)] for index in ranked
-            if best_value - score_value(results, index) <= config.tie_tol]
+            if score_within_tolerance(best_value - score_value(results, index), config.tie_tol)]
     certificates = []
     if config.allow_boundary_plateau:
         certificates = _full_strip_certificates(results, tied, records, state['full_strip_stages'],
                                                 leader, best, config)
     certificates = [item for item in certificates if item['edge_key'] != parameter_hash(leader)]
     issues, waivers = _conditional_repairs(results, tied, axes, config, certificates)
+    for issue in issues:
+        if issue['candidate'] is not None:
+            _bind_coefficients(issue['candidate'], supplied)
     bracketed, bracket = _bracket(results, leader, config)
     state['winner_bracket'] = bracket
     state['winner_bracket_resolved'] = bracketed
@@ -604,7 +747,7 @@ def next_search_stage(results, initial_grid, config, state=None):
         added = {axis: set() for axis in config.axes}
         for item in issues:
             if item['candidate'] is not None:
-                added[item['axis']].add(item['candidate'][item['axis']])
+                added[item['axis']].add(float(item['candidate'][item['axis']]))
         first, second = config.axes
         expansion_grids = []
         if added[first]:
@@ -645,12 +788,13 @@ def _check_folds(folds, n_rows):
     return materialized
 
 
-def _sampling_protocol(checkpoint, grid, controlled_parameter, cv_seeds, refit_seed, explicit_refit_seed):
+def _sampling_protocol(estimator, grid, controlled_parameter, cv_seeds, refit_seed, explicit_refit_seed,
+                       *, training_data, folds, stage_field='checkpoint'):
     """Describe the planned draws separately from the frozen row partitions."""
-    _, terminal_path, _ = ensemble_parameter_path(checkpoint.estimator)
+    _, terminal_path, _ = ensemble_parameter_path(estimator)
     parameter_path = [*terminal_path, 'random_state']
     parameter = '__'.join(parameter_path)
-    initial_seed = ensemble_sampling_seed(checkpoint.estimator)
+    initial_seed = ensemble_sampling_seed(estimator)
     controls_ensemble = (cv_seeds is not None and initial_seed is not None
                          and controlled_parameter.split('__') == parameter_path)
     if controls_ensemble:
@@ -667,7 +811,7 @@ def _sampling_protocol(checkpoint, grid, controlled_parameter, cv_seeds, refit_s
         if any(path == parameter_path[:len(path)] or
                (path[-1] == 'steps' and path[:-1] == parameter_path[:len(path) - 1]) for path in paths):
             cv = {'policy': 'candidate_parameter', 'seeds_per_candidate': 1,
-                  'stage_seed_field': 'checkpoint.candidate_sampling_seeds'}
+                  'stage_seed_field': stage_field + '.candidate_sampling_seeds'}
             if parameter_path in paths:
                 cv['configured_seeds'] = [sampling_seed_value(value) for value in grid[parameter]]
             refit = {'policy': 'selected_candidate_seed'}
@@ -678,7 +822,7 @@ def _sampling_protocol(checkpoint, grid, controlled_parameter, cv_seeds, refit_s
     if cv['policy'] == 'unavailable':
         parameter, parameter_path = None, None
     protocol = {'seed_parameter': parameter, 'terminal_seed_path': parameter_path, 'cv': cv, 'final_refit': refit,
-                'training_data': checkpoint.identity['data'], 'folds': checkpoint.identity['folds']}
+                'training_data': training_data, 'folds': folds}
     if cv_seeds is not None and not controls_ensemble:
         protocol['other_seed_parameter'] = {
             'parameter': controlled_parameter, 'path': controlled_parameter.split('__'), 'cv_seeds': list(cv_seeds),
@@ -698,12 +842,36 @@ def _refused_stage(proposal):
             'dispatched_evaluations': 0}
 
 
+@contextmanager
+def _adaptive_session(run_dir, session):
+    """Claim the report directory before either mode starts writing to it."""
+    output = _io_path(run_dir)
+
+    def check_mode():
+        checkpoints = (output / 'cv-checkpoints').exists()
+        reports = (output / 'run.json').exists() or (output / 'status.json').exists()
+        if session is None and (reports or checkpoints):
+            raise FileExistsError(f'A fresh adaptive search requires a new run directory: {run_dir}')
+        if session is not None and reports and not checkpoints:
+            raise CheckpointError('This report directory has no adaptive CV checkpoint. Use a new run directory.')
+
+    check_mode()
+    with _Lease(output / 'adaptive.lock'):
+        check_mode()
+        with (session if session is not None else nullcontext()) as active:
+            yield active
+
+
+_CHECKPOINTING_UNSET = object()
+
+
+@publish_frozen_outputs()
 def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         run_dir, *, config=None, jobs=1, error_policy='nan',
                         settings=None, verbose=0, resume=False,
                         reuse_equivalent_folds='auto', cv_seeds=None, refit_seed=None,
                         ratio_refinement=None, numerical_confirmation=None, final_native_threads=1,
-                        pair_recovery=False, pair_recovery_max_bytes=None):
+                        pair_recovery=False, pair_recovery_max_bytes=None, checkpointing=_CHECKPOINTING_UNSET):
     """Evaluate only new candidates on fixed training folds, then refit once.
 
     The candidate/expansion budgets hold final fitting and held-out scoring if
@@ -711,6 +879,26 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     end outward checks at a tied edge; local bracketing and stability still
     apply. Explicit resume reuses only completed, verified candidate/fold fits
     under the same data, folds, parameters, policy and runtime identity.
+    Checkpointing owns dense features and array targets. Each pandas feature
+    frame uses its own common dtype and positional row index. Supported text
+    column names retain their order as built-in strings; positional columns
+    become an array. Supported frozen predictors use checkpoint-owned copies.
+    Use checkpointing=True to choose these semantics explicitly. Omitting it
+    on a new study warns for one public release if preparation changes a pandas
+    feature dtype or cannot verify a physical column dtype in training or
+    held-out data. The warning identifies each affected split and distinguishes
+    confirmed changes from unverified dtypes. The following release will
+    require an explicit choice for those studies, including new studies with
+    pair recovery or equivalent-fold reuse. A verified resume retains its mode.
+    With checkpointing=False, fresh training uses native estimator-facing
+    inputs, including pandas column dtypes, row indices and training target
+    containers. It normalizes supported text feature names, snapshots held-out
+    labels for scoring, and uses ordinary scikit-learn clones. A custom step
+    that mutates shared FrozenEstimator state must isolate its changes per fold.
+    Choose fresh mode, for example, when a column selector routes integer and
+    floating columns separately. Choose a mode explicitly for custom indexing
+    even when all column dtypes are preserved.
+    Fresh runs write stage reports and require a new directory for each search.
     Automatic equivalent-fold reuse shares completed results between
     supported selection ratios that retain exactly the same training rows.
     Explicit reuse_equivalent_folds=False disables this optimization.
@@ -742,6 +930,9 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     fitting. A separate recover_final_fit attempt uses the same timing policy
     and verified CV evidence. Once held-out scoring is reserved,
     an incomplete scoring attempt is not automatically repeated.
+    Use predict_adaptive_result(result, X) to apply the fitted run's held-out
+    feature preparation to each new batch. result['model'] is the raw fitted
+    pipeline. Completed checkpoint replay returns reports with model=None.
     """
     final_native_threads = validate_timed_native_threads(final_native_threads)
     invocation_started = perf_counter()
@@ -753,6 +944,12 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         raise ValueError('jobs must be a positive integer.')
     if error_policy not in ('nan', 'raise'):
         raise ValueError('error_policy must be nan or raise.')
+    implicit_checkpointing = checkpointing is _CHECKPOINTING_UNSET
+    if implicit_checkpointing:
+        checkpointing = True
+    elif not isinstance(checkpointing, (bool, np.bool_)):
+        raise ValueError('checkpointing must be boolean.')
+    checkpointing = bool(checkpointing)
     if type(reuse_equivalent_folds) is str and reuse_equivalent_folds == 'auto':
         pass
     elif isinstance(reuse_equivalent_folds, (bool, np.bool_)):
@@ -761,6 +958,10 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         raise ValueError('reuse_equivalent_folds must be boolean or auto.')
     if type(pair_recovery) is not bool:
         raise ValueError('pair_recovery must be boolean.')
+    if not checkpointing:
+        if resume or pair_recovery or reuse_equivalent_folds is True:
+            raise ValueError('resume=True, pair_recovery=True and reuse_equivalent_folds=True require checkpointing=True.')
+        reuse_equivalent_folds = False
     if pair_recovery_max_bytes is not None:
         if not pair_recovery:
             raise ValueError('pair_recovery_max_bytes requires pair_recovery.')
@@ -772,7 +973,25 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         raise ValueError('Pair recovery does not support multi-seed CV.')
     pair_options = ({'pair_recovery': True, 'pair_recovery_max_bytes': pair_recovery_max_bytes}
                     if pair_recovery else {})
-    grid = _initial_grid(grid, config)
+    if checkpointing and (type(grid) is not dict or any(
+            type(name) is not str or not _plain_choices(values)
+            for name, values in grid.items())):
+        # Inspect visible frozen inputs before calling a supplied iterator,
+        # mapping hook, or key's hash. It can yield different choices.
+        _admit_initial_grid(pipeline, grid, settings)
+    grid = _materialize_grid(grid)
+    # Bind the choices we will actually use, before numeric conversions,
+    # parameter hooks, or replay of a completed selection.
+    named_scores = _admit_initial_grid(pipeline, grid, settings) if checkpointing else None
+    grid = _normalize_initial_grid(grid, config)
+    declared_grid = grid
+    original_pipeline = pipeline
+    identity_grid = grid
+    if checkpointing:
+        check_parameter_transport((pipeline, grid))
+        pipeline, grid, identity_grid = _own_frozen_grid(pipeline, grid, seed_parameter=(
+            config.prefix + 'random_state' if cv_seeds is not None else None))
+        named_scores = {**(named_scores or {}), **checkpoint_admission.declared_score_rules(pipeline, grid)}
     ratio_bounds = None
     if ratio_refinement is not None:
         if not isinstance(ratio_refinement, RatioRefinementConfig):
@@ -804,32 +1023,72 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     failure_dir = _io_path(run_dir / 'failures')
     if not failure_dir.is_dir():
         raise ValueError('Create a fresh run directory with new_run_directory first.')
-    folds = _check_folds(folds, len(X_train))
-    if not resume:
+    if not checkpointing:
+        # Match GridSearchCV's estimator-facing containers in both CV and refit.
+        X_train, y_train = indexable(X_train, y_train)
+        check_consistent_length(X_test, y_test)
+    folds = _check_folds(folds, len(X_train) if checkpointing else _num_samples(y_train))
+    if not checkpointing:
+        native_preflight = _noncheckpoint_preflight_final_native_threads(final_native_threads, pipeline)
+    elif not resume:
         preflight_final_native_threads(final_native_threads, pipeline)
-    # Own the held-out values too: the saved identity must describe what is
-    # eventually scored even if a caller modifies its arrays during CV.
-    y_train = preserve_text_sequence(y_train)
-    X_test = np.array(X_test, copy=True)
-    y_test = preserve_text_sequence(y_test)
-    y_test = np.array(y_test, copy=True, subok=has_sparse_text_domain(y_test))
-    X_test.setflags(write=False)
-    y_test.setflags(write=False)
-    identity = {'training': data_fingerprint(X_train, y_train),
-                'held_out': data_fingerprint(X_test, y_test)}
+    if not checkpointing:
+        X_train = normalize_plain_frame(X_train, to_workers=jobs > 1)
+    # A resume without an existing, matching identity is rejected by CheckpointedCV.
+    check_implicit_dtypes = implicit_checkpointing and not resume
+    if check_implicit_dtypes:
+        # Either frame can project through application code that mutates its
+        # own columns or another reference to the training or held-out frame.
+        train_dtypes = pandas_feature_dtypes(X_train)
+        test_dtypes = train_dtypes if X_test is X_train else pandas_feature_dtypes(X_test)
+    X_test, y_test = own_held_out_data(X_test, y_test, checkpointing=checkpointing)
+    identity = {}
     metadata = {'schema_version': 1, 'policy': asdict(config), 'initial_grid': grid,
+                'data': identity, 'folds': [{'train': t, 'validation': v} for t, v in folds],
+                'settings': {'jobs': jobs, 'native_threads': 1, 'scoring': 'accuracy',
+                             'final_native_threads': final_native_threads, 'held_out_native_threads': 1,
+                             'error_policy': error_policy, 'parameters': (parameter_snapshot(pipeline) if checkpointing
+                                                                         else safe_report(lambda: parameter_snapshot(pipeline))),
+                             'user': {} if settings is None else settings}}
+    references = GridChoiceReferences(grid, config.axes, scientific_key=(
+        (lambda value: _digest(_stable(value))) if checkpointing else None))
+    if coefficient_types := _coefficient_types(grid, config.axes):
+        metadata['initial_coefficient_types'] = coefficient_types
+    if references.choices:
+        metadata['initial_grid_choice_types'] = references.types(declared_grid)
+    if checkpointing:
+        metadata.update({
                 'workflow_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                'planner_choices_sha256': hashlib.sha256(Path(__file__).with_name('planner_choices.py').read_bytes()).hexdigest(),
+                'frozen_admission_sha256': hashlib.sha256(Path(checkpoint_admission.__file__).read_bytes()).hexdigest(),
                 'preprocessing_sha256': hashlib.sha256(Path(__file__).with_name('mnist_preprocessing.py').read_bytes()).hexdigest(),
                 'reporting_sha256': {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
                                      for name in ('evaluation_reporting.py', 'work_reporting.py')},
                 'final_thread_policy_sha256': final_thread_policy_sha256(),
-                'final_recovery_sha256': hashlib.sha256(Path(__file__).with_name('final_recovery.py').read_bytes()).hexdigest(),
-                'data': identity, 'folds': [{'train': t, 'validation': v} for t, v in folds],
-                'settings': {'jobs': jobs, 'native_threads': 1, 'scoring': 'accuracy',
-                             'final_native_threads': final_native_threads, 'held_out_native_threads': 1,
-                             'error_policy': error_policy, 'parameters': parameter_snapshot(pipeline),
-                             'user': {} if settings is None else settings}}
-    original_risks = clone_risk_paths(pipeline)
+                'final_recovery_sha256': hashlib.sha256(Path(__file__).with_name('final_recovery.py').read_bytes()).hexdigest()})
+    else:
+        metadata['settings']['checkpointing'] = False
+    if named_scores:
+        # A nested scoring rule may be introduced only by the outer grid. A
+        # completed adaptive replay returns before fitting its candidates.
+        metadata['named_scores'] = named_scores
+    if identity_grid is not grid and (aliases := _frozen_alias_identity((pipeline, grid))):
+        metadata['frozen_alias_paths'] = aliases
+        # An inner search can change a wrapper shared with a grid choice even
+        # when no outer key names the wrapper's estimator. A per-choice joblib
+        # hash omits that relationship to the template or another dimension.
+        for name, choices in grid.items():
+            seen_choices = {}
+            others = {key: values for key, values in grid.items() if key != name}
+            for choice in choices:
+                if not supplies_estimator(choice):
+                    continue
+                first = seen_choices.setdefault(parameter_hash({name: choice}), choice)
+                if first is not choice and (_frozen_alias_identity((pipeline, others, first))
+                                            != _frozen_alias_identity((pipeline, others, choice))):
+                    raise CheckpointError(f'Adaptive search cannot distinguish shared frozen wrappers '
+                                          f'for {name!r}. Use distinct grid choices or separate runs.')
+    original_risks = clone_risk_paths(original_pipeline)
     if original_risks:
         metadata['settings']['clone_risk_paths'] = original_risks
     if reuse_equivalent_folds:
@@ -849,7 +1108,10 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         metadata['numerical_confirmation'] = {
             'config': asdict(numerical_confirmation), 'profile': confirmation_profile,
             'policy_sha256': hashlib.sha256(Path(__file__).with_name('numerical_confirmation.py').read_bytes()).hexdigest()}
-    rows, stages, seen = [], [], set()
+    def planning_choices():
+        return nullcontext() if checkpointing else fresh_planning(grid, config.axes)
+
+    rows, stages = [], []
     accumulated = _results(rows, len(folds))
     ranked = []
     searches = {}
@@ -1002,6 +1264,11 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             unavailable_report(error, message_errors=message_errors)
         return summary
 
+    def near_coordinates(candidates):
+        axes = config.axes + ((config.prefix + 'sv_selection_ratio',) if ratio_refinement is not None else ())
+        with planning_choices():
+            return disclose(candidates, axes, previous=[row['params'] for row in rows])
+
     def evaluate(label, candidates, proposal_report=None):
         nonlocal phase, last_search, active_work, accumulated, ranked, original_finished
         phase = label + '_cv'
@@ -1010,30 +1277,37 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         write_json_atomic(run_dir / 'status.json', {
             'state': 'running', 'phase': phase, 'new_candidates': len(candidates),
             'completed_candidates': len(rows)}, replace=True)
-        candidate_grid = [{name: [value] for name, value in parameters.items()}
-                          for parameters in candidates]
         seed_note = '' if cv_seeds is None else f' and {len(cv_seeds)} sampling seeds'
         print(f'{label}: checking {len(candidates)} candidates on {len(folds)} fixed folds{seed_note}.', flush=True)
         publish_report(run_dir / (label + '-plan.json'), lambda: {
             'schema': 1, 'scope': 'original_search_stage', 'stage': label,
-            'budget': candidate_budget(config.max_candidates, len(seen), len(candidates), True),
+            'budget': candidate_budget(config.max_candidates, len(rows), len(candidates), True),
             'proposal_report': proposal_report,
-            'near_coordinates': safe_report(lambda: disclose(
-                candidates, config.axes + ((config.prefix + 'sv_selection_ratio',)
-                    if ratio_refinement is not None else ()),
-                previous=[row['params'] for row in rows])),
-            'workload_plan': workload_plan(checkpoint.estimator, candidates, checkpoint.y, folds,
-                seeds=cv_seeds, reuse={'completed_fold_receipts': resume,
+            'near_coordinates': safe_report(lambda: near_coordinates(candidates)),
+            'workload_plan': workload_plan(template, candidates, target, folds,
+                seeds=cv_seeds, checkpointing=checkpointing,
+                reuse={'completed_fold_receipts': resume,
                                       'equivalent_folds': reuse_equivalent_folds,
                                       'completed_pairs': pair_recovery}),
         }, announce=True)
         started = perf_counter()
         active_work['started'] = started
-        search = checkpoint.search(candidate_grid, stage=label)
+        if checkpointing:
+            candidate_grid = [{name: [value] for name, value in parameters.items()}
+                              for parameters in candidates]
+            search = checkpoint.search(candidate_grid, stage=label)
+            check_selection_state()
+            summary = search.checkpoint_summary_
+        else:
+            from fresh_cv import fresh_stage_search
+            search = fresh_stage_search(template, candidates, training, target, folds,
+                                        jobs=jobs, error_policy=error_policy, cv_seeds=cv_seeds,
+                                        seed_parameter=seed_parameter, failure_dir=failure_dir)
+            summary = search.stage_summary_
         elapsed = perf_counter() - started
         work_stages.append({'name': label, 'wall_seconds': elapsed,
-                            'eligibility': search.checkpoint_summary_.get('eligibility'),
-                            'work_summary': deepcopy(search.checkpoint_summary_.get('work_summary'))})
+                            'eligibility': summary.get('eligibility'),
+                            'work_summary': deepcopy(summary.get('work_summary'))})
         active_work = None
         current = search.cv_results_
         keys = [key for key in _results([], len(folds)) if key not in ('params', 'accuracy_evidence')]
@@ -1044,10 +1318,11 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                          **{key: float(current[key][index]) for key in keys}})
             if 'stationarity' in current:
                 rows[-1]['stationarity'] = current['stationarity'][index]
-            seen.add(parameter_hash(bare))
         stage = {'name': label, 'new_candidates': len(candidates),
                  'total_candidates': len(rows), 'wall_seconds': elapsed,
-                 'parameters': candidates, 'checkpoint': search.checkpoint_summary_}
+                 'parameters': candidates, stage_field: summary}
+        if references.choices:
+            stage['grid_choice_indices'] = [references.indices(p) for p in candidates]
         stages.append(stage)
         write_json_atomic(run_dir / (label + '-cv.json'), {
             **stage, 'cv_results': {**current, 'params': [bare_parameters(p) for p in current['params']]},
@@ -1077,8 +1352,10 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
         with parallel_config(backend='loky', inner_max_num_threads=1), threadpool_limits(limits=1):
             while review is None:
                 results = _results(rows, len(folds))
-                check_selection_state()
-                proposal = next_search_stage(results, grid, config, policy_state)
+                if checkpointing:
+                    check_selection_state()
+                with planning_choices():
+                    proposal = next_search_stage(results, grid, config, policy_state)
                 policy_state = proposal['state']
                 review = proposal['review']
                 if review is None:
@@ -1089,17 +1366,20 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                         'schema': 1, 'scope': 'refused_coefficient_stage',
                         'decision': review['state'], 'stopping_reason': review['stopping_reason'],
                         'budget': (proposal.get('proposal_report') or {}).get('budget')
-                                  or candidate_budget(config.max_candidates, len(seen), None, False),
+                                  or candidate_budget(config.max_candidates, len(rows), None, False),
                         'proposal_report': proposal.get('proposal_report'), 'refused_stage_fits_dispatched': 0,
                     }, announce=True)
 
-            coefficient_review = deepcopy(review)
+            with planning_choices():
+                coefficient_review = copy_search_record(review)
             ratio_started = ratio_refinement is not None and review['state'] == 'accepted'
             if ratio_started:
                 while True:
-                    check_selection_state()
-                    proposal = next_ratio_stage(_results(rows, len(folds)), grid, config,
-                                                ratio_refinement, ratio_policy_state)
+                    if checkpointing:
+                        check_selection_state()
+                    with planning_choices():
+                        proposal = next_ratio_stage(_results(rows, len(folds)), grid, config,
+                                                    ratio_refinement, ratio_policy_state)
                     ratio_policy_state = proposal['state']
                     review = proposal['review']
                     if review is not None:
@@ -1109,7 +1389,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                                 'schema': 1, 'scope': 'refused_ratio_stage',
                                 'decision': review['state'], 'stopping_reason': review['stopping_reason'],
                                 'budget': (proposal.get('proposal_report') or {}).get('budget')
-                                          or candidate_budget(config.max_candidates, len(seen), None, False),
+                                          or candidate_budget(config.max_candidates, len(rows), None, False),
                                 'proposal_report': proposal.get('proposal_report'), 'refused_stage_fits_dispatched': 0,
                             }, announce=True)
                         break
@@ -1117,12 +1397,15 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
 
             original_finished = True
             results = accumulated
-            check_selection_state()
+            if checkpointing:
+                check_selection_state()
             index = int(ranked[0]) if len(ranked) else None
             selection = None if index is None else {
                 'candidate_index': index, 'parameters': rows[index]['params'],
                 'source_stage': rows[index]['stage'],
                 'mean_cv_accuracy': rows[index]['mean_test_score']}
+            if selection is not None and references.choices:
+                selection['grid_choice_indices'] = references.indices(selection['parameters'])
             if selection is not None and 'stationarity' in results:
                 ties = [int(i) for i in ranked if results['rank_test_score'][i] == 1]
                 selection['tied_best_candidate_indices'] = ties
@@ -1152,6 +1435,11 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                     'started': ratio_started, 'completed_rounds': ratio_policy_state.get('rounds', 0),
                     'stable_rounds': ratio_policy_state.get('stable_rounds', 0)}
                 if ratio_started:
+                    if 'best_candidate_index' in ratio_policy_state:
+                        # The resumable ratio state has a JSON display of the
+                        # leader. Return the corresponding scientific CV row.
+                        ratio_index = ratio_policy_state['best_candidate_index']
+                        ratio_policy_state['best_parameters'] = dict(results['params'][ratio_index])
                     # The earlier coefficient bracket describes its old winner.
                     # Report the follow-up winner's actual conditional evidence.
                     review['winner_bracket'] = ratio_policy_state.get('winner_bracket')
@@ -1164,7 +1452,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                     'review_state': review['state'], 'stopping_reason': review['stopping_reason']}, replace=resume)
             confirmation_payload = {}
             if numerical_confirmation is not None:
-                search_review = deepcopy(review)
+                with planning_choices():
+                    search_review = copy_search_record(review)
                 if review['state'] == 'accepted':
                     phase = 'numerical_confirmation_cv'
                     write_json_atomic(run_dir / 'status.json', {
@@ -1174,19 +1463,22 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                     active_work = {'kind': 'numerical_confirmation', 'name': 'numerical_confirmation',
                                    'started': perf_counter(),
                                    'planned_candidates': min(len(ranked), numerical_confirmation.top_k)}
-                    check_selection_state()
+                    if checkpointing:
+                        check_selection_state()
                     confirmation_report = run_numerical_confirmation(
-                        pipeline=checkpoint.estimator, results=results, rows=rows, searches=searches,
-                        folds=folds, X=checkpoint.X, y=checkpoint.y, run_dir=run_dir,
+                        pipeline=template, results=results, rows=rows, searches=searches,
+                        folds=folds, X=training, y=target, run_dir=run_dir,
                         config=numerical_confirmation, search_config=config, jobs=jobs,
                         error_policy=error_policy, resume=resume, cv_seeds=cv_seeds,
                         seed_parameter=seed_parameter, reuse_equivalent_folds=reuse_equivalent_folds,
-                        parent_identity=checkpoint.identity_sha256, **pair_options)
-                    confirmation_eligibility = confirmation_report.get('checkpoint_summary', {}).get('eligibility')
+                        parent_identity=checkpoint.identity_sha256 if checkpointing else None,
+                        checkpointing=checkpointing, **pair_options)
+                    confirmation_summary = confirmation_report.get('checkpoint_summary' if checkpointing else 'stage_summary', {})
+                    confirmation_eligibility = confirmation_summary.get('eligibility')
                     confirmation_work.update(
                         state=confirmation_report['state'], candidate_count=confirmation_report['candidate_count'],
                         wall_seconds=perf_counter() - active_work['started'],
-                        work_summary=deepcopy(confirmation_report.get('checkpoint_summary', {}).get('work_summary')))
+                        work_summary=deepcopy(confirmation_summary.get('work_summary')))
                     active_work = None
                     if confirmation_report['state'] not in ('stable', 'needs_review'):
                         raise ValueError('Unexpected numerical confirmation state.')
@@ -1227,7 +1519,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             phase = 'final_refit'
             selected_index = index
             if sampling.get('final_refit', {}).get('policy') == 'selected_candidate_seed':
-                stage_seeds = searches[selection['source_stage']].checkpoint_summary_.get('candidate_sampling_seeds')
+                stage_summary = next(stage[stage_field] for stage in stages if stage['name'] == selection['source_stage'])
+                stage_seeds = stage_summary.get('candidate_sampling_seeds')
                 if stage_seeds is not None:
                     sampling['final_refit']['seed'] = stage_seeds[rows[index]['stage_index']]
             write_json_atomic(run_dir / 'status.json', {'state': 'running', 'phase': phase}, replace=True)
@@ -1239,20 +1532,32 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                 refit_parameters[seed_parameter] = refit_seed
             pipeline_fit_seconds = None
             try:
-                model, source_may_share = clone_final_model(
-                    clone, checkpoint.estimator, refit_parameters, original_risks=original_risks)
+                clone_selected = clone_final_model if checkpointing else clone_ordinary_final_model
+                model, source_may_share = clone_selected(clone, template, refit_parameters, original_risks=original_risks)
+                if checkpointing:
+                    _check_legacy_rng_fit(model)
                 final_runtime = configure_final_model(model, source_may_share=source_may_share)
                 if 'timing_unavailable' in final_runtime:
                     started = active_work['started'] = None
                     refit_work['timing_unavailable'] = final_runtime['timing_unavailable']
-                publish_final_handoff(checkpoint, model, X_test, y_test, selection, review,
-                                      source_may_share=source_may_share)
-                with timed_model_phase(), final_fit_threads(final_native_threads, model, final_runtime,
-                                                           frozen_runtime=checkpoint.runtime):
+                if checkpointing:
+                    publish_final_handoff(checkpoint, model, X_test, y_test, selection, review,
+                                          source_may_share=source_may_share)
+                    _check_pipeline_cache(model)
+                    fit_threads = final_fit_threads(final_native_threads, model, final_runtime, frozen_runtime=checkpoint.runtime)
+                    fit_inputs = checkpoint_pipeline_cache.fit_context(model, checkpoint.runtime, final_native_threads)
+                else:
+                    fit_threads = _noncheckpoint_final_fit_threads(final_native_threads, model, final_runtime,
+                                                                 preflight=native_preflight)
+                    fit_inputs = nullcontext()
+                with timed_model_phase(), fit_threads:
+                    training_view = feature_view(checkpoint.X, for_estimator=True) if checkpointing else training
                     pipeline_started = None if started is None else perf_counter()
-                    model.fit(checkpoint.X, checkpoint.y)
+                    with fit_inputs as fitted_inputs:
+                        model.fit(training_view, target)
                     if pipeline_started is not None:
                         pipeline_fit_seconds = perf_counter() - pipeline_started
+                    del training_view
             except Exception as error:
                 write_failure_json(run_dir / 'refit.json', {'state': 'failed', **selection,
                     'wall_seconds': None if started is None else perf_counter() - started,
@@ -1261,10 +1566,13 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                 raise
             refit_seconds = None if started is None else perf_counter() - started
             management_seconds = None if started is None else refit_seconds - pipeline_fit_seconds
+            if checkpointing:
+                fitted_inputs.check_model(model)
             refit = {'state': 'completed', **selection, 'wall_seconds': refit_seconds,
                      'pipeline_fit_seconds': pipeline_fit_seconds,
                      'fit_management_seconds': management_seconds,
-                     'diagnostics': checkpoint.diagnostics(model, checkpoint.y), 'native_runtime': final_runtime}
+                     'diagnostics': (checkpoint.diagnostics(model, target) if checkpointing else
+                                     safe_report(lambda: diagnostics(model, target))), 'native_runtime': final_runtime}
             refit_work.update(state='completed', wall_seconds=refit_seconds,
                               pipeline_fit_seconds=pipeline_fit_seconds,
                               fit_management_seconds=management_seconds)
@@ -1274,7 +1582,7 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                 refit_work['base_cache'] = unavailable_report(error)
             for name, reporter in (
                     ('numerical_checks', lambda: numerical_check_summary(refit['diagnostics'])),
-                    ('selection_composition', lambda: selection_composition(refit['diagnostics'], checkpoint.y))):
+                    ('selection_composition', lambda: selection_composition(refit['diagnostics'], target))):
                 try:
                     refit[name] = reporter()
                 except Exception as error:
@@ -1294,18 +1602,23 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             write_json_atomic(run_dir / 'review.json', review, replace=True)
             phase = 'held_out_scoring'
             write_json_atomic(run_dir / 'status.json', {'state': 'running', 'phase': phase}, replace=True)
-            checkpoint.check_runtime()
+            if checkpointing:
+                checkpoint.check_runtime()
             scoring_work.update(state='running', attempted=True)
             active_work = {'kind': 'held_out_scoring', 'started': perf_counter()}
             if 'prediction_timing_unavailable' in final_runtime:
                 active_work['started'] = None
                 scoring_work['timing_unavailable'] = final_runtime['prediction_timing_unavailable']
-            reserve_normal_scoring(checkpoint)
+            test_view = feature_view(X_test, for_estimator=True) if checkpointing else X_test
             with timed_model_phase():
-                prediction_started = None if active_work['started'] is None else perf_counter()
-                predictions = model.predict(X_test)
-                prediction_finished = perf_counter()
-                accuracy = float(accuracy_score(y_test, predictions))
+                with (checkpoint_pipeline_cache.scoring_context(fitted_inputs) if checkpointing else nullcontext()):
+                    if checkpointing:
+                        fitted_inputs.check_model(model)
+                        reserve_normal_scoring(checkpoint)
+                    prediction_started = None if active_work['started'] is None else perf_counter()
+                    predictions = model.predict(test_view)
+                    prediction_finished = perf_counter()
+                    accuracy = float(accuracy_score(y_test, predictions))
                 scoring_finished = perf_counter()
             prediction_seconds = None if prediction_started is None else prediction_finished - prediction_started
             accuracy_scoring_seconds = scoring_finished - prediction_finished
@@ -1324,7 +1637,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
                     completed[key] = final_runtime[key]
             reporting_started = perf_counter()
             try:
-                completed['held_out_classification'] = classification_report(y_test, predictions)
+                completed['held_out_classification'] = classification_report(
+                    y_test, predictions, expected_accuracy=accuracy)
             except Exception as error:
                 completed['held_out_classification'] = unavailable_report(error)
             scoring_work['secondary_metric_reporting_seconds'] = perf_counter() - reporting_started
@@ -1333,31 +1647,68 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             # A verified completed resume never fits or scores the test set again.
             completion_work = safe_work_snapshot('completed', snapshot_point='before_completion_receipt')
             eligibility = safe_report(lambda: eligibility_snapshot('completed', review['stopping_reason']))
-            checkpoint.write_artifact('completed', {
-                'completion_work_summary': completion_work,
-                'eligibility_summary': eligibility,
-                'completed': completed, 'review': review, 'selection': selection,
-                'refit': refit, 'cv_results': results, 'policy_state': policy_state,
-                'stages': stages, **ratio_payload, **confirmation_payload})
+            if checkpointing:
+                checkpoint.write_artifact('completed', references.record({
+                    'completion_work_summary': completion_work,
+                    'eligibility_summary': eligibility,
+                    'completed': completed, 'review': review, 'selection': selection,
+                    'refit': refit, 'cv_results': results, 'policy_state': policy_state,
+                    'stages': stages, **ratio_payload, **confirmation_payload}))
             write_json_atomic(run_dir / 'review.json', review, replace=True)
             write_json_atomic(run_dir / 'completed.json', completed, replace=resume)
             write_json_atomic(run_dir / 'status.json', {'state': 'completed', 'phase': phase,
                                                        'stopping_reason': review['stopping_reason']}, replace=True)
-            historical_work = completion_work
+            if checkpointing:
+                historical_work = completion_work
             publish_eligibility(eligibility)
-            result.update(model=model, completed=completed, refit=refit,
+            result.update(model=model, checkpointing=checkpointing, training_feature_names=training_feature_names,
+                          completed=completed, refit=refit,
                           eligibility_summary=eligibility, completion_work_summary=completion_work,
                           work_summary=publish_work('completed'))
             return result
     # Acquire exclusive ownership and verify identity before changing run/status
     # files. A mismatch or another live coordinator leaves their state untouched.
-    with CheckpointedCV(run_dir, pipeline, X_train, y_train, folds, jobs=jobs,
-                        error_policy=error_policy, resume=resume,
-                        provenance=metadata,
-                        reuse_equivalent_folds=reuse_equivalent_folds,
-                        cv_seeds=cv_seeds, seed_parameter=seed_parameter, **pair_options) as checkpoint:
-        saved = checkpoint.read_artifact('completed')
+    if checkpointing:
+        session = CheckpointedCV(run_dir, pipeline, X_train, y_train, folds, jobs=jobs,
+                            error_policy=error_policy, resume=resume,
+                            provenance=metadata if identity_grid is grid else {**metadata, 'initial_grid': identity_grid},
+                            reuse_equivalent_folds=reuse_equivalent_folds,
+                            cv_seeds=cv_seeds, seed_parameter=seed_parameter, **pair_options)
+        template, training, target = session.estimator, session.X, session.y
+        # Fingerprint the snapshots actually passed to the estimators.
+        identity.update(training=data_fingerprint(training, target), held_out=data_fingerprint(X_test, y_test))
+    else:
+        session = None
+        template, training, target = pipeline, X_train, y_train
+        identity.update(training={'n_samples': _num_samples(target)}, held_out={'n_samples': _num_samples(y_test)})
+    training_feature_names = check_feature_order(training, X_test)
+    if check_implicit_dtypes:
+        changed_inputs, unverified_inputs = [], []
+        for role, dtypes, prepared in (('training (X_train)', train_dtypes, training),
+                                       ('held-out (X_test)', test_dtypes, X_test)):
+            changed, unverified = checkpoint_feature_dtype_status(dtypes, prepared)
+            if changed:
+                changed_inputs.append(role)
+            if unverified:
+                unverified_inputs.append(role)
+        reasons = []
+        if changed_inputs:
+            reasons.append('changes at least one pandas feature column dtype in ' + ' and '.join(changed_inputs))
+        if unverified_inputs:
+            reasons.append('cannot verify all pandas feature column dtypes in ' + ' and '.join(unverified_inputs))
+        if reasons:
+            warnings.warn(
+                'Checkpoint preparation ' + ' and '.join(reasons)
+                + '. Pass checkpointing=True to use the prepared representation and enable recovery, or '
+                  'checkpointing=False to use native inputs in a fresh search. The next public release '
+                  'will require this choice for new searches on affected data.',
+                FutureWarning, stacklevel=3)  # run_adaptive_search has a contextmanager decorator.
+    stage_field = 'checkpoint' if checkpointing else 'fresh_cv'
+    with (_adaptive_selection_scope(globals() if checkpointing else None),
+          _adaptive_session(run_dir, session) as checkpoint):
+        saved = checkpoint.read_artifact('completed') if checkpointing else None
         if saved is not None:
+            references.restore(saved)
             historical_work = saved.get('completion_work_summary')
             refit_work['state'] = scoring_work['state'] = 'not_performed_replay'
             confirmation_work['state'] = 'not_performed_replay'
@@ -1382,18 +1733,23 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             return {**saved, 'model': None, 'run_dir': run_dir, 'resumed_completed': True,
                     'work_summary': publish_work('completed_replay'),
                     'selected_search': None, 'coarse_search': None, 'last_search': None}
-        assert_normal_final_allowed(checkpoint)
-        sampling = safe_report(lambda: _sampling_protocol(checkpoint, grid, seed_parameter,
-                                                          cv_seeds, refit_seed, explicit_refit_seed))
+        if checkpointing:
+            assert_normal_final_allowed(checkpoint)
+        sampling = safe_report(lambda: _sampling_protocol(template, grid, seed_parameter,
+            cv_seeds, refit_seed, explicit_refit_seed, stage_field=stage_field,
+            training_data=checkpoint.identity['data'] if checkpointing else identity['training'],
+            folds=checkpoint.identity['folds'] if checkpointing else metadata['folds']))
         write_json_atomic(run_dir / 'run.json', {
-            **metadata, 'sampling': sampling, 'checkpoint_identity_sha256': checkpoint.identity_sha256}, replace=resume)
+            **metadata, 'sampling': sampling,
+            **({'checkpoint_identity_sha256': checkpoint.identity_sha256} if checkpointing else {})}, replace=resume)
         try:
             return execute()
         except (KeyboardInterrupt, SystemExit) as error:
             write_failure_json(run_dir / 'status.json', {
                 'state': 'interrupted', 'phase': phase,
                 'failure': exception_details(error), 'final_runtime': final_runtime,
-                'recovery': 'Resume with the same settings and output directory; completed folds are retained.'},
+                'recovery': ('Resume with the same settings and output directory; completed folds are retained.'
+                             if checkpointing else 'Start a fresh search in a new output directory.')},
                 replace=True)
             publish_work('interrupted', message_errors=BaseException)
             publish_failure_eligibility('interrupted', 'interrupted')
