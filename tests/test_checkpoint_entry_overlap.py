@@ -151,6 +151,7 @@ def harness(sources, tmp_path):
         return {'identity': state.instance.identity}
 
     ns = dict(CheckpointError=TestCheckpointError, Parallel=Pool,
+        require_checkpoint_numpy=lambda: events.append(('require_checkpoint_numpy',)),
         delayed=lambda function: lambda *args, **kwargs: (function, args, kwargs),
         parallel_config=lambda **kwargs: Context('config'), threadpool_limits=lambda **kwargs: Context('limits'),
         _execution_import_probe=imports, _execution_runtime_probe=authority, _probe_execution_runtime=legacy,
@@ -186,6 +187,7 @@ def test_exact_public_entry_order_and_task_counts(harness):
     context = harness.make()
     assert context.__enter__() is context
     events = harness.events
+    assert events[0] == ('require_checkpoint_numpy',)
     assert [event for event in events if event[0] == 'submit'] == [('submit', 'imports', 2), ('submit', 'authority', 1)]
     assert events.index(('submit', 'imports', 2)) < events.index(('parent', 1)) < events.index(('submit', 'authority', 1))
     assert events.index(('parent', 2)) < events.index(('pool_exit',)) < events.index(('write', 'identity.json'))

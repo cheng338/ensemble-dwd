@@ -10,6 +10,8 @@ from sklearn import get_config
 
 
 def synthetic_runtime(*, source='fixed-unit-fixture', pools=None, packages=None):
+    from cv_checkpoint import _checkpoint_print_options
+
     if pools is None:
         pools = [dict(filepath=str(Path(__file__).resolve().with_name('__synthetic_blas__')),
                       user_api='blas', num_threads=1,
@@ -18,7 +20,7 @@ def synthetic_runtime(*, source='fixed-unit-fixture', pools=None, packages=None)
         pools = [dict(row, sha256=row.get('sha256', 'b' * 64)) for row in pools]
     return dict(python=source, implementation='CPython-unit-fixture', machine='unit-fixture',
                 packages={} if packages is None else deepcopy(packages), package_native={},
-                sklearn_config=get_config(), numpy_error_modes=np.geterr(),
+                sklearn_config=get_config(), numpy_error_modes=np.geterr(), numpy_print_options=_checkpoint_print_options(),
                 files_sha256='a' * 64, file_count=1 + len({row['filepath'] for row in pools}),
                 native_pools=pools,
                 runtime_policy='execution-role-v3', common_files_sha256='c' * 64,

@@ -616,6 +616,15 @@ def run_search_workflow(pipeline, grid, X_train, y_train, X_test, y_test, folds,
             'completed': completed, 'selection': selection, 'review': review, 'run_dir': run_dir}
 
 
+def check_checkpoint_runtime(parser):
+    from cv_checkpoint import CheckpointError, require_checkpoint_numpy
+
+    try:
+        require_checkpoint_numpy()
+    except CheckpointError as error:
+        parser.error(str(error))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_preprocessing_arguments(parser)
@@ -705,6 +714,7 @@ def main(argv=None):
         return
     if args.data is None:
         parser.error('--data is required with --run.')
+    check_checkpoint_runtime(parser)
 
     X_train, X_test, y_train, y_test = load_local_data(args.data, *args.digits)
     if np.min(np.unique(y_train, return_counts=True)[1]) < 5:

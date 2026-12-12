@@ -240,9 +240,11 @@ direct waits supplied actual exit codes. Source hashes remained unchanged.
 
 Four independent cache workers proved compute-once and shared-key behavior.
 Injected unavailable-lock errors proved that computation and publication remain
-blocked and that errno/cause are retained. The Linux test used a private scratch directory under `/tmp`. The home NFS
-lock service lay outside this test. No lock bypass, automatic cache relocation or timeout extension was
-introduced. The chosen cache filesystem must still provide working locks.
+blocked and that errno/cause are retained. The Linux test used a private
+scratch directory in the system temporary directory. The home NFS lock
+service lay outside this test. No lock bypass, automatic cache relocation or
+timeout extension was introduced. The chosen cache filesystem must still
+provide working locks.
 
 Windows checks include a fresh process with a requested temporary root longer
 than 260 characters, helper reads and cleanup, environment restoration, and all

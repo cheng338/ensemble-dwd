@@ -25,7 +25,7 @@ from ensemble_dwd import EnsembleKernelSVM, mnist_svm_param_grid
 EXAMPLES_DIRECTORY = str(Path(__file__).resolve().parent)
 if EXAMPLES_DIRECTORY not in sys.path:
     sys.path.insert(0, EXAMPLES_DIRECTORY)
-from tune_mnist import (load_local_data, positive_int, add_seed_arguments,
+from tune_mnist import (check_checkpoint_runtime, load_local_data, positive_int, add_seed_arguments,
                         seed_search_options, report_seed_options,
                         add_preprocessing_arguments, preprocessing_options,
                         add_ratio_arguments, ratio_search_options,
@@ -137,6 +137,7 @@ def main(argv=None):
         return
     if args.data is None:
         parser.error("--data is required with --run.")
+    check_checkpoint_runtime(parser)
 
     X_train, X_test, y_train, y_test = load_local_data(args.data, *args.digits)
     if min(np.unique(y_train, return_counts=True)[1]) < 5:

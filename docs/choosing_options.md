@@ -152,7 +152,10 @@ before launching. They do not introduce internal tuning into the estimators.
 
 In Python, choose `run_adaptive_search(..., checkpointing=True)` when the
 pipeline should see a dense matrix with a common dtype, ordered string column
-names where available, and positional row numbers. This mode supports resume.
+names where available, and positional row numbers. This mode supports resume
+and requires NumPy 2.1 or later. The MNIST tuning commands use it with
+`--run`. On older supported NumPy versions, use the Python function with
+`checkpointing=False` and a new run directory.
 Choose `checkpointing=False` when the pipeline depends on a feature column's
 original dtype, sample index, target container or a genuine frozen predictor.
 Fresh runs repeat interrupted work. A custom calibrator that edits pretrained

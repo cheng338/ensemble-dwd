@@ -395,8 +395,8 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
                       source_run, attempt_dir, *, final_native_threads, resume=False):
     """Fit the accepted final clone and score held-out data under its recorded policy.
 
-    Supply the already selected, unfitted pipeline. Its typed identity must
-    exactly match the handoff; parameters are never reconstructed from JSON.
+    Recovery requires NumPy 2.1 or later. Supply the already selected,
+    unfitted pipeline with the exact typed identity recorded in the handoff.
     Changed data, common source/libraries or model settings are not migrations.
     A new named attempt may have different coordinator-only pools; its full
     runtime is then fixed for every execution of that attempt. Completed replay
@@ -405,6 +405,7 @@ def recover_final_fit(final_pipeline, X_train, y_train, X_test, y_test,
     A scoring-start record
     without a committed result blocks automatic retries, including new paths.
     """
+    checkpoint_module.require_checkpoint_numpy()
     if type(resume) is not bool:
         raise ValueError('resume must be boolean')
     requested = phase_threads.validate_timed_native_threads(final_native_threads)

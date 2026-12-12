@@ -151,9 +151,12 @@ class CheckpointWorkReportingTests(WorkReportingFixture):
         folder = new_run_directory(self.root / 'ineligible')
         pipeline = self.pipeline()
         grid = {'ensemble__sv_selection_ratio': [.8]}
-        with patch.object(EnsembleKernelSVM, 'fit',
-                          side_effect=IneligibleSelectionError('controlled missing cache evidence')):
+        # Keep the public fit signature available to checkpoint routing.
+        # Fail inside fit before the estimator can report any cache flags.
+        with patch.object(EnsembleKernelSVM, '_fit',
+                          side_effect=IneligibleSelectionError('controlled missing cache evidence')) as fit:
             result = self.search(folder, pipeline, grid)
+        self.assertEqual(fit.call_count, len(self.folds))
         self.assert_counts(result.work_summary_, executed=2)
         self.assertEqual(result.work_summary_['evaluations']['executed_ineligible'], 2)
         cache = result.work_summary_['base_cache']

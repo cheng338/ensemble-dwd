@@ -4,7 +4,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
-from inspect import getattr_static, isdatadescriptor
+from inspect import getattr_static, isdatadescriptor, signature
 from io import BytesIO
 from pathlib import Path
 import pickle
@@ -1389,6 +1389,20 @@ def frozen_alias_paths(value):
     return [paths for paths in groups.values() if len(paths) > 1]
 
 
+_PIPELINE_TRANSFORM_INPUT = signature(Pipeline).parameters['transform_input'].default
+
+
+def plain_pipeline_input(pipeline):
+    """These fits pass only X and y, so the stock X_val route is inactive."""
+    names = pipeline.transform_input
+    if names is None:
+        return True
+    # Earlier sklearn versions only allow lists or None. Keep both accepted
+    # settings distinct in estimator identity, even when neither routes data.
+    return (type(names) is tuple and len(names) == 1 and type(names[0]) is str
+            and names[0] == 'X_val' and _PIPELINE_TRANSFORM_INPUT == names)
+
+
 def _read_only_grid_fit(value):
     """A closed class of fits whose frozen scalers are only asked to transform."""
     from sklearn.preprocessing import StandardScaler
@@ -1416,7 +1430,7 @@ def _read_only_grid_fit(value):
         if type(item) is DecisionTreeClassifier and not pretrained:
             return all(plain(v) for v in item.get_params(deep=False).values())
         if type(item) is Pipeline:
-            return (item.memory is None and type(item.verbose) is bool and getattr(item, 'transform_input', None) is None
+            return (item.memory is None and type(item.verbose) is bool and plain_pipeline_input(item)
                     and type(item.steps) is list
                     and all(visit(step, search=search, pretrained=pretrained) for _, step in item.steps))
         if type(item) is not GridSearchCV or not search or type(item.estimator) is not Pipeline:

@@ -56,11 +56,12 @@ from sklearn import config_context, get_config
 from sklearn.base import BaseEstimator, clone
 from sklearn.frozen import FrozenEstimator
 from sklearn.model_selection import ParameterGrid
-from sklearn.pipeline import Pipeline
+from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import NuSVC, SVC
 from sklearn.utils import get_tags
-from sklearn.utils.metadata_routing import MetadataRequest
+from sklearn.utils._metadata_requests import COMPOSITE_METHODS, SIMPLE_METHODS, MethodMetadataRequest
+from sklearn.utils.metadata_routing import MetadataRequest, UNUSED
 from threadpoolctl import ThreadpoolController, threadpool_limits
 
 import checkpoint_admission
@@ -130,6 +131,16 @@ class CheckpointError(RuntimeError):
 
 class CheckpointBusyError(CheckpointError):
     """Another coordinator or surviving fold worker still owns this run."""
+
+
+def require_checkpoint_numpy():
+    """Older NumPy can replace array formatting without exposing the active hook."""
+    # NumpyVersion treats local build labels and post-releases as prereleases.
+    release = np.__version__.partition('+')[0].partition('.post')[0]
+    if np.lib.NumpyVersion(release) < '2.1.0':
+        raise CheckpointError(
+            f'Saved-fold checkpointing requires NumPy 2.1 or later (found {np.__version__}). '
+            'For a fresh search, use run_adaptive_search(..., checkpointing=False) in a new directory.')
 
 
 class _MissingEquivalentSource(CheckpointError):
@@ -468,7 +479,7 @@ def _runtime_mismatch_details(expected, observed):
     if left is None or right is None:
         return ' (runtime record structure differs)'
     names = ('python', 'implementation', 'machine', 'packages', 'package_native', 'sklearn_config',
-             'numpy_error_modes', 'warning_error_policy', 'files_sha256', 'file_count', 'native_pools')
+             'numpy_error_modes', 'numpy_print_options', 'warning_error_policy', 'files_sha256', 'file_count', 'native_pools')
     changed = [name for name in names
                if (name in left) != (name in right) or left.get(name) != right.get(name)]
     if not changed:
@@ -869,12 +880,50 @@ def _checkpoint_candidates(candidate_grid):
 class _FrozenReferences(dict):
     has_nested_search = False
     score_settings = None
+    histogram_classes = ()
+
+    def __init__(self, root):
+        super().__init__()
+        self.root = root
+        self.routing_owners = {}
+        self.routing_container_views = set()
+        self.routing_print_options = None
+        self.retained_instance_dicts = {}
+        self.routing_declarations = {}
 
 
 def _stable(value):
     """Encode scientific values and the sharing a clone can preserve in this graph."""
-    wrappers = _FrozenReferences()
-    encoded = _stable_value(value, wrappers, {})
+    wrappers = _FrozenReferences(value)
+    retained = {}
+    encoded = _stable_value(value, wrappers, retained)
+    if wrappers.histogram_classes:
+        _check_histogram_access(value, wrappers.histogram_classes)
+    # A retained estimator can update a parameter or diagnostic owner through
+    # its instance dictionary. Both traversals must finish before binding
+    # those aliases: observing a dictionary here must never skip its contents.
+    for key, (_, _, descriptor) in wrappers.retained_instance_dicts.items():
+        if key in retained:
+            descriptor['instance_dict_parameter'] = retained[key][1]
+        if key in wrappers.routing_owners:
+            descriptor['instance_dict_owner'] = wrappers.routing_owners[key][1]
+    # Class-level routing declarations stay live across sklearn clones. A
+    # retained parameter, estimator namespace or diagnostic owner can refer
+    # to that same dictionary and update it while a fold is running.
+    for key, (_, _, entry) in wrappers.routing_declarations.items():
+        for role, objects in (('parameter', retained), ('namespace', wrappers.retained_instance_dicts),
+                              ('owner', wrappers.routing_owners)):
+            if key in objects:
+                entry.append([role, objects[key][1]])
+    # sklearn can preserve a diagnostic owner's constructor data at the same
+    # time as an application clone preserves that object as a fit parameter.
+    links = [[index, retained[key][1]] for key, (_, index, _) in wrappers.routing_owners.items() if key in retained]
+    if links or wrappers.routing_print_options is not None:
+        settings = [links, wrappers.routing_print_options]
+        if isinstance(value, BaseEstimator):
+            encoded[1]['routing_owner_settings'] = settings
+        else:
+            encoded = ['routing_owner_settings', encoded, settings]
     if (isinstance(value, BaseEstimator)
             and (wrappers.score_settings is not None or wrappers and wrappers.has_nested_search)):
         # Admission resolves nested grid overrides as well as template settings.
@@ -903,9 +952,9 @@ def _retained_reference(value, members, *, array_parameter=False):
     return None
 
 
-def _retained_field_layout(estimator, parameters):
+def _retained_field_layout(estimator, parameters, instance_dict):
     """Bind every retained instance field to a declared parameter or sklearn setting."""
-    fields = [(None, name, value) for name, value in vars(estimator).items()]
+    fields = [(None, name, value) for name, value in instance_dict.items()]
     for position, cls in enumerate(type(estimator).__mro__):
         if '__slots__' in vars(cls):
             for name, descriptor in vars(cls).items():
@@ -927,6 +976,511 @@ def _retained_field_layout(estimator, parameters):
     # An optional private field can select a calibration even when its value
     # equals a declared parameter. Slots and dictionary entries are distinct.
     return [[position, _text_identity(name)] for position, name, _ in fields]
+
+
+def _routing_owner(owner, wrappers, retained_members):
+    # sklearn keeps the original owner even when cloning an ordinary estimator.
+    # A public request setter can make it appear in a diagnostic later in fit.
+    error = ('Checkpointed metadata routing requires an identifiable diagnostic message and owner state. '
+             'Use ordinary CV for a custom owner representation or unsupported retained data.')
+
+    def encode(value, *, request_state=False):
+        cls = type(value)
+        if (cls is np.ndarray or isinstance(value, np.generic)) and wrappers.routing_print_options is None:
+            wrappers.routing_print_options = _stable_mapping(_checkpoint_print_options(), wrappers, retained_members, False)
+        if cls in (str, bool, int, float, type(None)) or isinstance(value, np.generic):
+            return _stable_value(value, wrappers, retained_members)
+        prior = _retained_reference(value, wrappers.routing_owners)
+        if cls in (dict, set):
+            # The same method dictionary or set can also be a displayed
+            # constructor parameter. Visit both roles under one object ordinal.
+            view = (id(value), request_state)
+            if view in wrappers.routing_container_views:
+                return ['owner_reference', prior]
+            wrappers.routing_container_views.add(view)
+            if cls is dict:
+                entries = []
+                for key, item in value.items():
+                    membership = (request_state and type(item) is set and type(key) is str
+                                  and key in ('_auto_requests', '_explicit_requests'))
+                    entries.append([encode(key), encode(item, request_state=membership)])
+                data = ['dict', entries]
+            elif all(type(item) in (str, np.str_) for item in value):
+                names = [encode(item) for item in value]
+                # Method request flags record membership. Elsewhere a stock
+                # estimator can display a scorer set in iteration order.
+                data = ['names', sorted(names, key=_canonical) if request_state else names]
+            else:
+                raise CheckpointError(error)
+            return data if prior is None else ['owner_view', prior, data]
+        if prior is not None:
+            return ['owner_reference', prior]
+        if cls is np.ndarray:
+            array = _stable_value(value, wrappers, retained_members)
+            if not value.flags.owndata:
+                if type(value.base) is not np.ndarray:
+                    raise CheckpointError(error)
+                array.append(['base', value.ctypes.data - value.base.ctypes.data, encode(value.base)])
+            return array
+        if cls in (list, tuple):
+            return [cls.__name__, [encode(item) for item in value]]
+        if cls in (MetadataRequest, MethodMetadataRequest):
+            state = vars(value)
+            encoded = encode(state, request_state=cls is MethodMetadataRequest)
+            if cls is MethodMetadataRequest:
+                _check_routing_auto_insertions(state)
+            return [cls.__name__, encoded]
+        if (isinstance(value, BaseEstimator) and cls.__repr__ is BaseEstimator.__repr__
+                and cls.__str__ is object.__str__ and cls.__format__ is object.__format__
+                and cls.__getattribute__ is object.__getattribute__ and not hasattr(cls, '__getattr__')
+                and inspect.getattr_static(value, '_routing_repr', _LOCAL_CONFIG_UNSET) is _LOCAL_CONFIG_UNSET
+                and (cls.get_params is BaseEstimator.get_params or getattr(cls.get_params, '__module__', '').startswith('sklearn.'))
+                and 'get_params' not in vars(value) and not any(vars(base).get('__slots__') for base in cls.__mro__)):
+            # get_params constructs a temporary mapping. Only the input values
+            # and actual instance fields can share mutable state with the fit.
+            descriptor, _, stored = _estimator_routing_identity(value, wrappers)
+            return ['estimator', descriptor, fields(_routing_parameters(value, stored)), encode(vars(value))]
+        raise CheckpointError(error)
+
+    def fields(mapping):
+        if type(mapping) is not dict or any(type(key) is not str for key in mapping):
+            raise CheckpointError(error)
+        return [[_text_identity(key), encode(value)] for key, value in mapping.items()]
+
+    if type(owner) not in (str, np.str_) and not isinstance(owner, BaseEstimator):
+        raise CheckpointError(error)
+    return encode(owner)
+
+
+_SKLEARN_ROUTING_ROOT = Path(sys.modules['sklearn'].__file__).parent
+
+
+def _sklearn_routing_class(cls):
+    module = sys.modules.get(cls.__module__)
+    return (cls.__module__.startswith('sklearn.') and module is not None
+            and vars(module).get(cls.__name__) is cls
+            and Path(vars(module).get('__file__') or '').is_relative_to(_SKLEARN_ROUTING_ROOT))
+
+
+def _stock_routing_hook(cls, name):
+    # Resolve descriptors without binding them. A user function can copy a
+    # stock method's name and module, including via functools.wraps.
+    hook = inspect.getattr_static(cls, name, None)
+    function = hook.__func__ if type(hook) is classmethod else hook
+    if type(function) is not FunctionType:
+        return False
+    return any(vars(base).get(name) is hook and _sklearn_routing_class(base)
+               and function.__globals__ is vars(sys.modules[base.__module__])
+               and function.__code__.co_qualname == base.__qualname__ + '.' + name
+               for base in cls.__mro__)
+
+
+def _stock_router_delegates(cls, state, custom_bases):
+    # Stock routers call other estimator methods to select children, scorers
+    # and callbacks. Preserve their dispatch without executing the router or
+    # maintaining a separate list of private helpers for every meta-estimator.
+    getter = inspect.getattr_static(cls, 'get_metadata_routing')
+    if getter is BaseEstimator.get_metadata_routing:
+        return True
+    callbacks = sys.modules.get('sklearn.callback._callback_support')
+    mixin = vars(callbacks).get('CallbackSupportMixin') if callbacks is not None else None
+    compose = sys.modules.get('sklearn.compose._column_transformer')
+    column = vars(compose).get('ColumnTransformer') if compose is not None else None
+    # FeatureUnion and ColumnTransformer read their configured children
+    # directly. Pipeline also delegates iteration over its steps.
+    direct = (FeatureUnion.get_metadata_routing, vars(column).get('get_metadata_routing') if column else None)
+    routing_methods = (getter,) if getter in direct else ()
+    if getter is Pipeline.get_metadata_routing and '_add_callback_routing' not in getter.__code__.co_names:
+        routing_methods = (getter, vars(Pipeline).get('_iter'))
+    elif mixin is not None and getter in (vars(mixin).get('get_metadata_routing'), Pipeline.get_metadata_routing):
+        # The stock callback helper only checks for partial_fit and callbacks.
+        # Leave conditionally available methods to the conservative check.
+        partial = inspect.getattr_static(cls, 'partial_fit', _LOCAL_CONFIG_UNSET)
+        if (not state.keys() & {'_skl_callbacks', 'partial_fit'}
+                and inspect.getattr_static(cls, '_skl_callbacks', _LOCAL_CONFIG_UNSET) is _LOCAL_CONFIG_UNSET
+                and (partial is _LOCAL_CONFIG_UNSET or type(partial) is FunctionType)):
+            routing_methods = (getter, vars(mixin).get('_add_callback_routing'))
+            if getter is Pipeline.get_metadata_routing:
+                routing_methods += (vars(Pipeline).get('_iter'),)
+    reads = None
+    if routing_methods and all(type(method) is FunctionType for method in routing_methods):
+        reads = {name for method in routing_methods for name in (*method.__code__.co_names, *method.__code__.co_consts)
+                 if type(name) is str}
+    custom_ids = {id(base) for base in custom_bases}
+    stock_bases = [base for base in cls.__mro__ if id(base) not in custom_ids]
+    names = set(state)
+    for base in custom_bases:
+        if base is not object:
+            names.update(vars(base))
+    for name in names:
+        if name.startswith('__') or name in SIMPLE_METHODS:
+            continue
+        stock = next((vars(base)[name] for base in stock_bases if name in vars(base)), _LOCAL_CONFIG_UNSET)
+        if stock is _LOCAL_CONFIG_UNSET and name not in getter.__code__.co_names:
+            continue
+        member = inspect.getattr_static(cls, name, _LOCAL_CONFIG_UNSET)
+        if (reads is not None and name not in reads and name not in state and not name.startswith('_')
+                and name != 'get_params' and type(member) is FunctionType and type(stock) is FunctionType):
+            continue  # This ordinary method participates in neither routing nor constructor parameter lookup.
+        if (name in state or member is not stock) and inspect.getattr_static(type(stock), '__get__', None) is not None:
+            # sklearn generates new set_*_request descriptors on subclasses.
+            if name not in ('set_' + method + '_request' for method in SIMPLE_METHODS):
+                return False
+        if stock is _LOCAL_CONFIG_UNSET and inspect.getattr_static(type(member), '__get__', None) is not None:
+            return False  # A descriptor can synthesize a child outside the stored parameters.
+    return True
+
+
+_HIST_VALIDATION_NAMES = ('X_val', 'y_val', 'sample_weight_val')
+
+
+def _check_histogram_access(root, histogram_classes):
+    """A public request setter during fit can remove several validation names."""
+    walk = checkpoint_admission._walk
+    models = [item for item in walk([root], stop_at_wrapper=True)
+              if isinstance(item, BaseEstimator) and not isinstance(item, FrozenEstimator)]
+    histograms = [item for item in models if isinstance(item, histogram_classes)]
+    if not histograms:
+        return
+    custom = []
+    for item in models:
+        cls = type(item)
+        family = checkpoint_frozen._stock_type(item)
+        native = family and family[0].partition('.')[0] in ('dwd', 'ensemble_dwd')
+        if (not (_sklearn_routing_class(cls) or native or cls is UnitPixelScaler)
+                or any(name in vars(item) for name in checkpoint_admission._OPERATIONS)):
+            custom.append(item)
+    if not custom:
+        return
+    error = ('Checkpointed metadata routing cannot preserve automatic request order when application '
+             'code can reconfigure a histogram gradient booster. Use ordinary cross-validation.')
+    # Include live dictionaries a retained estimator can edit without holding
+    # the booster itself. The original request owner is diagnostic state and
+    # may refer to a different estimator, so do not expand that edge here.
+    protected = set()
+    for item in histograms:
+        protected.update((id(item), id(vars(item))))
+        for base in type(item).__mro__:
+            protected.update(id(mapping) for name, mapping in vars(base).items()
+                             if '__metadata_request__fit' in name)
+        request = vars(item).get('_metadata_request')
+        if type(request) is MetadataRequest:
+            protected.update((id(request), id(vars(request))))
+            fit = vars(request).get('fit')
+            if type(fit) is MethodMetadataRequest:
+                state = vars(fit)
+                protected.update((id(fit), id(state)))
+                protected.update(id(state[name]) for name in ('_requests', '_auto_requests', '_explicit_requests')
+                                 if name in state)
+    # Start a fresh traversal at all custom roots. A shared container can be
+    # reached first from an ordinary stock step when encoding the identity.
+    if any(id(item) in protected for item in walk(custom, stop_at_wrapper=True)):
+        raise CheckpointError(error)
+    custom_ids = {id(item) for item in custom}
+    callback_ids = {id(item) for item in custom if callable(item)}
+    histogram_ids = {id(item) for item in histograms}
+    for item in models:
+        state = vars(item)
+        # A stock fit can pass a child or itself to a callback, for example
+        # RANSAC's is_model_valid. Stop at estimator boundaries: a callback
+        # belonging to a separate pipeline step does not receive its siblings.
+        # Pipeline dispatches a step through fit/transform/predict even if
+        # that step also implements __call__. Other settings may be callbacks.
+        settings = (field for name, field in state.items() if type(item) is not Pipeline or name != 'steps')
+        callback_access = callback_ids and _contains_histogram_callback(settings, callback_ids)
+        # A nested search can attach an estimator from its grid to a different
+        # owner during fit. Its original constructor edges alone are insufficient.
+        grid = state.get('param_grid', state.get('param_distributions'))
+        rewires = isinstance(item, checkpoint_admission._SEARCH) and checkpoint_frozen.supplies_estimator(grid)
+        if callback_access or rewires:
+            descendants = {id(node) for node in walk([item], stop_at_wrapper=True)}
+            if descendants & histogram_ids and (callback_access or descendants & custom_ids):
+                raise CheckpointError(error)
+
+
+def _contains_histogram_callback(settings, callback_ids):
+    pending = list(settings)
+    seen = set()
+    while pending:
+        value = pending.pop()
+        key = id(value)
+        if key in callback_ids:
+            return True
+        if key in seen:
+            continue
+        if type(value) is dict:
+            pending.extend(value.values())
+        elif type(value) in (list, tuple):
+            pending.extend(value)
+        else:
+            continue
+        seen.add(key)
+    return False
+
+
+def _class_routing_declarations(cls, descriptor, wrappers):
+    # Keep declaration order and sharing, including inherited stock defaults.
+    removed_validation = {}
+    defaults = []
+    for base in reversed(cls.__mro__):
+        for name, mapping in vars(base).items():
+            if '__metadata_request__' not in name:
+                continue
+            if type(mapping) is not dict:
+                raise CheckpointError('Unsupported class metadata request declaration for checkpoint identity')
+            entries = []
+            for key, alias in mapping.items():
+                if type(key) is not str or type(alias) not in (str, bool, type(None)):
+                    raise CheckpointError('Unsupported class metadata request declaration for checkpoint identity')
+                # sklearn removes its UNUSED singleton by identity.
+                entries.append([_text_identity(key), _text_identity(alias) if type(alias) is str else alias,
+                                alias is UNUSED])
+                if '__metadata_request__fit' in name and key in _HIST_VALIDATION_NAMES:
+                    removed_validation[key] = alias is UNUSED
+            declaration = [_text_identity(name), entries]
+            key = id(mapping)
+            declarations = wrappers.routing_declarations
+            if key in declarations:
+                declaration.append(['shared_declaration', declarations[key][1]])
+            else:
+                declarations[key] = mapping, len(declarations), declaration
+            defaults.append(declaration)
+    if defaults:
+        descriptor['sklearn_metadata_defaults'] = defaults
+    return sum(removed_validation.values())
+
+
+def _routing_method_inputs(estimator, descriptor, *, infer):
+    # sklearn probes method availability on instances. For default requests
+    # it also reads signatures on the class, following Python wrapper chains.
+    cls = type(estimator)
+    error = 'Checkpointed metadata routing requires statically identifiable method availability and signatures'
+    inputs = []
+    stored = {}
+    for name in (*SIMPLE_METHODS, *COMPOSITE_METHODS):
+        owner = next((base for base in cls.__mro__ if name in vars(base)), None)
+        member = vars(owner)[name] if owner is not None else _LOCAL_CONFIG_UNSET
+        # A constructor field can be called transform. A plain class default
+        # or a Python slot also exposes data, with no class method signature.
+        if (owner is None or type(member) is MemberDescriptorType
+                or inspect.getattr_static(type(member), '__get__', None) is None):
+            field = (_stored_fact(estimator, name, _LOCAL_CONFIG_UNSET) if type(member) is MemberDescriptorType
+                     else vars(estimator).get(name, member))
+            if field is not _LOCAL_CONFIG_UNSET:
+                if callable(field):
+                    raise CheckpointError(error)
+                if field is not None:
+                    stored[name] = field
+                inputs.append([name, 'stored_field', field is None])
+            continue
+        if name in vars(estimator):
+            raise CheckpointError(error)
+        stock = _sklearn_routing_class(owner)
+        kind = type(member)
+        if kind is checkpoint_admission._AvailableIfDescriptor and stock:
+            function = vars(member)['fn']  # Its class-level wrapper exposes this signature.
+            if (infer and name in SIMPLE_METHODS and type(function) is FunctionType
+                    and vars(function).get('__signature__', _LOCAL_CONFIG_UNSET) is None):
+                raise CheckpointError(error)  # The generated wrapper stops signature inference at *args, **kwargs.
+        elif kind in (staticmethod, classmethod):
+            function = member.__func__
+        else:
+            function = member
+        if type(function) is not FunctionType:
+            raise CheckpointError(error)
+        entry = [name, kind.__name__]
+        if infer and name in SIMPLE_METHODS and kind is not classmethod:
+            seen = set()
+            while '__signature__' not in vars(function) and '__wrapped__' in vars(function):
+                seen.add(id(function))
+                function = vars(function)['__wrapped__']
+                if type(function) is not FunctionType or id(function) in seen:
+                    raise CheckpointError(error)
+            signature = vars(function).get('__signature__')
+            if signature is not None:
+                if type(signature) is not inspect.Signature or type(signature.parameters) is not MappingProxyType:
+                    raise CheckpointError(error)
+                mapping, = gc.get_referents(signature.parameters)
+                if type(mapping) not in (dict, OrderedDict) or any(type(key) is not str
+                        or type(p) is not inspect.Parameter or type(p.kind) is not type(inspect.Parameter.KEYWORD_ONLY)
+                        for key, p in mapping.items()):
+                    raise CheckpointError(error)
+                names = [key for key, p in list(mapping.items())[1:]
+                         if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)]
+            elif vars(function).get('__text_signature__') is not None:
+                raise CheckpointError(error)
+            else:
+                code = function.__code__
+                names = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+                # sklearn discards the first signature parameter. For
+                # (*args, option=...), it discards *args and keeps option.
+                if code.co_argcount or not code.co_flags & inspect.CO_VARARGS:
+                    names = names[1:]
+            entry.append([_text_identity(key) for key in names])
+        if not stock or len(entry) > 2:
+            inputs.append(entry)
+    if inputs:
+        descriptor['sklearn_method_inputs'] = inputs
+    return stored
+
+
+def _routing_parameters(estimator, stored):
+    parameters = estimator.get_params(deep=False)
+    if type(parameters) is not dict:
+        raise CheckpointError('An estimator must return a plain constructor parameter dictionary')
+    if any(parameters.get(name, _LOCAL_CONFIG_UNSET) is not value for name, value in stored.items()):
+        raise CheckpointError('Checkpointed metadata routing requires stored method fields to be declared parameters')
+    return parameters
+
+
+def _estimator_routing_identity(estimator, wrappers):
+    cls = type(estimator)
+    error = ('Checkpointed metadata routing cannot identify custom metadata routing hooks or '
+             'dynamic request defaults. Use ordinary cross-validation.')
+    if (inspect.getattr_static(type(cls), '__getattribute__') is not type.__getattribute__
+            or inspect.getattr_static(type(cls), '__getattr__', None) is not None
+            or inspect.getattr_static(cls, '__getattribute__') is not object.__getattribute__
+            or inspect.getattr_static(cls, '__getattr__', None) is not None
+            or type(inspect.getattr_static(cls, '__dict__')) not in (GetSetDescriptorType, MemberDescriptorType)):
+        raise CheckpointError(error)
+    state = vars(estimator)
+    request = inspect.getattr_static(estimator, '_metadata_request', _LOCAL_CONFIG_UNSET)
+    if type(request) is MemberDescriptorType:
+        request = _stored_fact(estimator, '_metadata_request', _LOCAL_CONFIG_UNSET)
+    if request is not _LOCAL_CONFIG_UNSET and type(request) is not MetadataRequest:
+        raise CheckpointError('Unsupported estimator metadata request for checkpoint identity')
+    descriptor = _class_identity(estimator)
+    stored = _routing_method_inputs(estimator, descriptor, infer=request is _LOCAL_CONFIG_UNSET)
+    modern = hasattr(MethodMetadataRequest, 'add_auto_request')
+    hooks = ['get_metadata_routing', '_get_metadata_request']
+    custom_bases = [base for base in reversed(cls.__mro__) if not _sklearn_routing_class(base)]
+    if modern and ('_auto_request_sample_weight' in state
+                   or any('_auto_request_sample_weight' in vars(b) for b in custom_bases)):
+        flag = inspect.getattr_static(estimator, '_auto_request_sample_weight')
+        if type(flag) is not bool:
+            raise CheckpointError(error)
+        descriptor['sklearn_auto_request_sample_weight'] = flag
+    removed_validation = 0
+    if request is _LOCAL_CONFIG_UNSET:
+        if hasattr(BaseEstimator, '_get_class_level_metadata_request_values'):
+            hooks.append('_get_class_level_metadata_request_values')
+        else:
+            hooks.extend(('_get_default_requests', '_build_request_for_signature'))
+        removed_validation = _class_routing_declarations(cls, descriptor, wrappers)
+    if (any(name in state or not _stock_routing_hook(cls, name) for name in hooks)
+            or not _stock_router_delegates(cls, state, custom_bases)):
+        raise CheckpointError(error)
+    if not modern:
+        return descriptor, request, stored
+    # Histogram boosting adds these names in get_metadata_routing, after
+    # copying the local request. They can be absent after a public UNUSED.
+    ensemble = sys.modules.get('sklearn.ensemble')
+    if ensemble is not None:
+        histogram_classes = (ensemble.HistGradientBoostingClassifier, ensemble.HistGradientBoostingRegressor)
+        for stock in histogram_classes:
+            if isinstance(estimator, stock):
+                wrappers.histogram_classes = histogram_classes
+                if request is _LOCAL_CONFIG_UNSET:
+                    if (inspect.getattr_static(cls, 'fit') is not inspect.getattr_static(stock, 'fit')
+                            or removed_validation > 1):
+                        raise CheckpointError(error)
+                else:
+                    method = vars(request).get('fit')
+                    if type(method) is MethodMetadataRequest:
+                        # A custom enclosing estimator can enable automatic
+                        # requests during fit. Only a standalone stock learner
+                        # with built-in scoring and scalar settings rules that out.
+                        root = wrappers.root
+                        disabled = (type(root) in histogram_classes and type(estimator) in histogram_classes
+                                    and get_config().get('enable_metadata_auto_requests') is False
+                                    and all(type(field) in (str, bool, int, float, type(None))
+                                            for name, field in vars(root).items() if name != '_metadata_request')
+                                    and root.scoring == 'loss')
+                        if not disabled:
+                            _check_routing_auto_insertions(vars(method), _HIST_VALIDATION_NAMES)
+                break
+    return descriptor, request, stored
+
+
+def _check_routing_auto_insertions(state, inferred=()):
+    # Overwriting a request preserves its dictionary position. Adding several
+    # new names makes sklearn's set-difference iteration order observable.
+    if '_auto_requests' not in state:
+        return  # Earlier sklearn versions have no automatic requests.
+    auto, explicit, requests = (state.get(name) for name in ('_auto_requests', '_explicit_requests', '_requests'))
+    if type(auto) is not set or type(explicit) is not set or type(requests) is not dict:
+        raise CheckpointError('Unsupported estimator metadata request layout for checkpoint identity')
+    if inferred:
+        auto = auto.union(inferred)
+    if len(auto) > 1 and len(auto.difference(explicit, requests)) > 1:
+        # Successive sklearn clones can reconstruct the sets in different
+        # orders, even when the first two observed insertion orders agree.
+        raise CheckpointError('Checkpointed metadata routing cannot preserve the order of multiple new '
+                              'automatic requests across sklearn clones. Use ordinary cross-validation.')
+
+
+def _routing_identity(request, wrappers, retained_members, retains):
+    # The display serialization drops empty methods, auto-requests, explicit
+    # overrides and stored composite methods. Reading a composite can create it.
+    fields = vars(request)
+    modern = hasattr(MethodMetadataRequest, 'add_auto_request')
+    error = 'Unsupported estimator metadata request layout for checkpoint identity'
+    method_fields = {'owner', 'method', '_requests'}
+    root_fields = {'owner', *SIMPLE_METHODS}
+    if modern:
+        method_fields.update(('_auto_requests', '_explicit_requests'))
+        root_fields.add('_composite_requests')
+    if fields.keys() != root_fields:
+        raise CheckpointError(error)
+    composite = fields.get('_composite_requests', {})
+    if type(composite) is not dict or any(type(k) is not str or k not in COMPOSITE_METHODS for k in composite):
+        raise CheckpointError(error)
+
+    def name_key(key):
+        if type(key) not in (str, np.str_):
+            raise CheckpointError(error)
+        return _stable_value(key, wrappers, retained_members)
+
+    records = []
+    members = [fields, composite] if modern else [fields]
+    owner_ids = [_routing_owner(fields['owner'], wrappers, retained_members)]
+    for name in (*SIMPLE_METHODS, *composite):
+        record = composite[name] if name in composite else fields[name]
+        if type(record) is not MethodMetadataRequest:
+            raise CheckpointError(error)
+        state = vars(record)
+        if state.keys() != method_fields or type(state['method']) is not str or state['method'] != name:
+            raise CheckpointError(error)
+        raw = state['_requests']
+        if type(raw) is not dict:
+            raise CheckpointError(error)
+        requests = []
+        for key, value in raw.items():
+            if type(value) not in (str, bool, int, float, type(None)) and not isinstance(value, np.generic):
+                raise CheckpointError(error)
+            requests.append([name_key(key), _stable_value(value, wrappers, retained_members)])
+        entry = [name, requests]
+        members.extend((record, state, raw))
+        if modern:
+            for field in ('_auto_requests', '_explicit_requests'):
+                names = state[field]
+                if type(names) is not set:
+                    raise CheckpointError(error)
+                entry.append(sorted((name_key(key) for key in names), key=_canonical))
+                members.append(names)
+            _check_routing_auto_insertions(state)
+        owner_ids.append(_routing_owner(state['owner'], wrappers, retained_members))
+        records.append(entry)
+
+    # Composite methods can issue warnings using the root owner. A custom
+    # clone can also retain shared request records, containers and owners.
+    links = []
+    if retains:
+        for index, member in enumerate(members):
+            prior = _retained_reference(member, retained_members)
+            if prior is not None:
+                links.append([index, prior])
+    return ['method_requests', records, owner_ids, links]
 
 
 def _stable_value(value, frozen_wrappers, retained_members, custom_clone=False):
@@ -1012,6 +1566,7 @@ def _stable_value(value, frozen_wrappers, retained_members, custom_clone=False):
                 return ['shared_frozen_estimator', frozen_wrappers[value], state]
             frozen_wrappers[value] = len(frozen_wrappers)
             return state
+        descriptor, request, stored = _estimator_routing_identity(value, frozen_wrappers)
         retains = custom_clone or checkpoint_frozen._custom_clone(value)
         if retains:
             # A child can return itself even when its parent uses sklearn's
@@ -1019,10 +1574,9 @@ def _stable_value(value, frozen_wrappers, retained_members, custom_clone=False):
             prior = _retained_reference(value, retained_members)
             if prior is not None:
                 return ['shared_clone_parameter', prior]
-        parameters = value.get_params(deep=False)
+        parameters = _routing_parameters(value, stored)
         if parameters.get('random_state', 0) is None:
             raise CheckpointError('Checkpointed estimators require an explicit random_state; None cannot safely resume stochastic work')
-        descriptor = _class_identity(value)
         if cls in checkpoint_admission._SEARCH:
             frozen_wrappers.has_nested_search = True
         if 'scoring' in parameters or 'param_grid' in parameters or 'param_distributions' in parameters:
@@ -1037,16 +1591,13 @@ def _stable_value(value, frozen_wrappers, retained_members, custom_clone=False):
         # set_*_request stores the consumer's per-method decisions outside its
         # constructor. Routers build their child routes from the estimators
         # below, so encode each explicit request once at its owning estimator.
-        request = getattr(value, '_metadata_request', _LOCAL_CONFIG_UNSET)
         if request is not _LOCAL_CONFIG_UNSET:
             if type(request) is not MetadataRequest:
                 raise CheckpointError('Unsupported estimator metadata request for checkpoint identity')
             prior = _retained_reference(request, retained_members) if retains else None
             if prior is None:
-                # sklearn builds the outer mapping on demand. Its per-method
-                # request dictionaries can be shared by a custom clone.
-                descriptor['sklearn_metadata_request'] = _stable_mapping(
-                    request._serialize(), frozen_wrappers, retained_members, retains)
+                descriptor['sklearn_metadata_request'] = _routing_identity(
+                    request, frozen_wrappers, retained_members, retains)
             else:
                 descriptor['sklearn_metadata_request'] = ['shared_clone_parameter', prior]
         # sklearn shares callback instances across clones. Their mutable state
@@ -1055,10 +1606,15 @@ def _stable_value(value, frozen_wrappers, retained_members, custom_clone=False):
             raise CheckpointError('Checkpointed estimators with active fit callbacks are unsupported')
         if retains and hasattr(value, '_skl_callbacks'):
             descriptor['sklearn_callbacks'] = _stable_value(value._skl_callbacks, frozen_wrappers, retained_members, True)
-        if type(parameters) is not dict:
-            raise CheckpointError('An estimator must return a plain constructor parameter dictionary')
         if retains:
-            descriptor['retained_fields'] = _retained_field_layout(value, parameters)
+            instance_dict = vars(value)
+            descriptor['retained_fields'] = _retained_field_layout(value, parameters, instance_dict)
+            key = id(instance_dict)
+            instance_dicts = frozen_wrappers.retained_instance_dicts
+            if key in instance_dicts:
+                descriptor['shared_instance_dict'] = instance_dicts[key][1]
+            else:
+                instance_dicts[key] = instance_dict, retained_members[id(value)][1], descriptor
         # get_params builds a projection; its values are the declared inputs.
         # Number those inputs, never the temporary dictionary returned here.
         return ['estimator', descriptor, _stable_mapping(parameters, frozen_wrappers, retained_members, retains)]
@@ -1551,6 +2107,7 @@ def runtime_fingerprint(*, check_inventory=True, native_threads=1):
     the full inventory before and after each search, while every worker checks
     the DWD/ensemble cache identity, loaded DLLs and checkpoint source each fit.
     """
+    require_checkpoint_numpy()
     if isinstance(native_threads, (bool, np.bool_)) or not isinstance(native_threads, (int, np.integer)) or native_threads < 1:
         raise ValueError('native_threads must be a positive integer')
     global _RUNTIME_FILES, _RUNTIME_PACKAGE_FILES, _RUNTIME_PACKAGES, _RUNTIME_MODULES
@@ -1654,6 +2211,7 @@ def runtime_fingerprint(*, check_inventory=True, native_threads=1):
     runtime = {'python': sys.version, 'implementation': platform.python_implementation(),
             'machine': platform.machine(), 'packages': emitted_packages, 'package_native': _RUNTIME_NATIVE,
             'sklearn_config': get_config(), 'numpy_error_modes': _checkpoint_error_modes(),
+            'numpy_print_options': _checkpoint_print_options(),
             'files_sha256': _RUNTIME_DIGEST, 'file_count': _RUNTIME_FILE_COUNT,
             'native_pools': sorted(pools, key=lambda row: row['filepath']),
             'runtime_policy': _RUNTIME_ROLE_POLICY,
@@ -1682,7 +2240,7 @@ def _runtime_fields(value):
 def _role_runtime(value):
     fields = _runtime_fields(value)
     required = {'python', 'implementation', 'machine', 'packages', 'package_native', 'sklearn_config',
-                'numpy_error_modes', 'files_sha256', 'file_count', 'native_pools', 'runtime_policy',
+                'numpy_error_modes', 'numpy_print_options', 'files_sha256', 'file_count', 'native_pools', 'runtime_policy',
                 'common_files_sha256', 'common_file_count'}
     if set(fields) - {'warning_error_policy'} != required or fields['runtime_policy'] != _stable(_RUNTIME_ROLE_POLICY):
         raise CheckpointError('Unsupported execution-role runtime policy')
@@ -1732,7 +2290,8 @@ def _require_execution_compatible(execution, coordinator):
     """Admit only P-only pools; actual workers still require exact full W."""
     worker, parent = _role_runtime(execution), _role_runtime(coordinator)
     common = ('python', 'implementation', 'machine', 'packages', 'package_native', 'sklearn_config',
-              'numpy_error_modes', 'warning_error_policy', 'runtime_policy', 'common_files_sha256', 'common_file_count')
+              'numpy_error_modes', 'numpy_print_options', 'warning_error_policy', 'runtime_policy',
+              'common_files_sha256', 'common_file_count')
     changed = [name for name in common
                if _canonical(worker.get(name)) != _canonical(parent.get(name))]
     if changed:
@@ -1789,6 +2348,40 @@ def _warning_error_policy():
         rules.append([action == 'error', pattern_key(message), category.__module__, qualified,
                       pattern_key(module), line])
     return {'default_error': default_error, 'rules': rules}
+
+
+def _checkpoint_print_options():
+    # A request created during fit can display an array in a warning that
+    # selects which inner fits fail. Read each process's effective options.
+    options = np.get_printoptions()
+    formatter = options.get('formatter')
+    if (formatter is not None and not (type(formatter) is dict and
+                                       all(type(key) is str and fn is None for key, fn in formatter.items()))
+            or options.get('override_repr') is not None):
+        raise CheckpointError('Checkpointed CV cannot identify custom NumPy diagnostic formatting. '
+                              'Use checkpointing=False with an application formatter.')
+    if formatter is not None:
+        options['formatter'] = formatter.copy()
+    # MaskedArray uses a separate NumPy setting for the text in missing cells.
+    # A stock estimator created during fit can include masked priors in a warning.
+    masked = np.ma.masked_print_option
+    marker, enabled = masked.display(), masked.enabled()
+    integer_flag = type(enabled) in (bool, int, np.bool_) or (
+        isinstance(enabled, np.integer) and type(enabled) is enabled.dtype.type)
+    if type(marker) not in (str, np.str_) or not integer_flag:
+        raise CheckpointError('Checkpointed CV requires a string marker and a scalar flag for NumPy masked display')
+    options['masked_display'] = [marker, enabled]
+    # NumPy accepts infinite bounds to print the whole array or line. Encode
+    # these display values without changing the finite estimator-parameter policy.
+    for name in ('threshold', 'linewidth', 'edgeitems'):
+        value = options[name]
+        if type(value) is float:
+            options[name] = ['float', value.hex()]
+        elif isinstance(value, np.floating) and type(value) is value.dtype.type:
+            options[name] = ['numpy_float', value.dtype.str, np.format_float_scientific(value, unique=True, trim='k')]
+        else:
+            options[name] = ['bound', value]
+    return options
 
 
 def _checkpoint_error_modes():
@@ -1895,6 +2488,8 @@ def _capture_worker_config():
 def _with_worker_config(function):
     @wraps(function)
     def run(*args, worker_config=None, **kwargs):
+        # Even a worker that finds a completed fold can open a lock and read a receipt.
+        require_checkpoint_numpy()
         # Serial dispatch (including a joblib fallback) runs in the caller's
         # own configuration. Keep its ordinary estimator side effects visible.
         if worker_config is None or worker_config[0] == (os.getpid(), threading.get_ident()):
@@ -2277,7 +2872,7 @@ def _fold_equivalence(candidate, identity, fold, y_train):
         if (not _unchanged_methods(model) or len(model.steps) != 2
                 or type(model.steps[0][1]) not in (StandardScaler, UnitPixelScaler)
                 or not _unchanged_methods(model.steps[0][1])
-                or getattr(model, 'transform_input', None) is not None):
+                or not checkpoint_frozen.plain_pipeline_input(model)):
             return None
         try:
             model._validate_params()
@@ -2969,6 +3564,8 @@ class _EntryImportPreparation:
 class CheckpointedCV:
     """Context-managed, fixed-fold, accuracy-only whole-pipeline CV.
 
+    Creating or resuming saved folds requires NumPy 2.1 or later.
+
     ``provenance`` must contain stable run settings, not timestamps or the
     subsequently returned ``identity``. ``resume=True`` permits only exact
     provenance/execution-runtime/data/fold matches. Common source/library
@@ -3054,6 +3651,7 @@ class CheckpointedCV:
                  resume=False, provenance=None, reuse_equivalent_folds='auto',
                  cv_seeds=None, seed_parameter=None, pair_recovery=False,
                  pair_recovery_max_bytes=None):
+        require_checkpoint_numpy()
         if isinstance(jobs, bool) or not isinstance(jobs, (int, np.integer)) or jobs < 1:
             raise ValueError('jobs must be a positive integer')
         if error_policy not in ('nan', 'raise'):
@@ -3121,6 +3719,8 @@ class CheckpointedCV:
         return self._features.as_input()
 
     def __enter__(self):
+        # A restored session can enter on a different NumPy version than its constructor used.
+        require_checkpoint_numpy()
         checkpoint_admission.check_frozen_policy(self.estimator)
         checkpoint_admission.check_guarded_provenance(self.estimator, self.provenance)
         self.folder.mkdir(parents=True, exist_ok=True)

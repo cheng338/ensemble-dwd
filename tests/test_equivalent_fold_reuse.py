@@ -21,6 +21,7 @@ if str(EXAMPLES) not in sys.path:
     sys.path.insert(0, str(EXAMPLES))
 import cv_checkpoint as checkpoint
 from evaluation_reporting import aggregate_eligibility
+import pair_recovery
 
 
 class CustomDWD(EnsembleKernelDWD):
@@ -70,6 +71,30 @@ class FoldEquivalenceProofTests(unittest.TestCase):
     def signature(self, model, labels, *, identity='a' * 64, fold=0):
         proof = checkpoint._fold_equivalence(model, identity, fold, np.asarray(labels))
         return None if proof is None else proof['key']
+
+    def test_pipeline_transform_input_limits_fold_and_pair_reuse(self):
+        model = pipeline(multiclass=True)
+        labels = np.repeat([0, 1, 2], 8)
+        default = model.transform_input
+        pair_recovery.validate_supported(model)
+        stock = self.signature(model, labels)
+        self.assertIsNotNone(stock)
+        model.set_params(transform_input=None)
+        pair_recovery.validate_supported(model)
+        disabled = self.signature(model, labels)
+        self.assertIsNotNone(disabled)
+        unsupported = [[], ['X_val'], ('other',), ('X_val', 'other')]
+        if default == ('X_val',):
+            self.assertNotEqual(stock, disabled)
+        else:
+            # Older sklearn accepts only lists or None, even for this name.
+            unsupported.append(('X_val',))
+        for value in unsupported:
+            with self.subTest(transform_input=value):
+                model.set_params(transform_input=value)
+                self.assertIsNone(self.signature(model, labels))
+                with self.assertRaises(ValueError):
+                    pair_recovery.validate_supported(model)
 
     def test_malformed_typed_ratio_and_duplicate_parameter_keys_are_rejected(self):
         model = pipeline().named_steps['model']
@@ -221,6 +246,30 @@ class EquivalentFoldReuseTests(unittest.TestCase):
     def receipts(self, name='run'):
         return [(path, json.loads(path.read_text())['payload'])
                 for path in (self.base / name / 'cv-checkpoints' / 'folds').glob('*.json')]
+
+    def test_ratio_aliases_and_replay_keep_pipeline_transform_input_distinct(self):
+        model = pipeline('svm')
+        settings = [None]
+        if model.transform_input == ('X_val',):
+            settings.append(('X_val',))
+        grid = {'transform_input': settings, 'model__sv_selection_ratio': [.875, .9]}
+        with self.session(estimator=model) as store:
+            result = store.search(grid)
+        summary = result.checkpoint_summary_
+        count = len(settings) * len(self.folds)
+        self.assertEqual(summary['executed_folds'], count)
+        self.assertEqual(summary['equivalent_reused_folds'], count)
+        records = {r['task_sha256']: r for _, r in self.receipts()}
+        for row in records.values():
+            if 'equivalent_reuse' in row:
+                source = records[row['equivalent_reuse']['source_task_sha256']]
+                self.assertEqual(dict(row['parameters'][1])['transform_input'],
+                                 dict(source['parameters'][1])['transform_input'])
+        with self.session(estimator=model, resume=True) as store:
+            replay = store.search(grid)
+        self.assertEqual(replay.checkpoint_summary_['reused_folds'], 2 * count)
+        self.assertEqual(replay.checkpoint_summary_['equivalent_reuse'], summary['equivalent_reuse'])
+        self.assert_scores_equal(replay, result)
 
     def test_ratio_aliases_use_only_their_own_scaler_output_configuration(self):
         grid = {'scale': [StandardScaler().set_output(transform=mode) for mode in ('default', 'pandas')],

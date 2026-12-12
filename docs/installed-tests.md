@@ -25,9 +25,10 @@ python -m pip install ../dwd ".[test]"
 python -m pytest tests -o "python_files=test*.py" -ra
 ```
 
-The test extra includes pandas for the binary and multiclass DataFrame
-feature-name checks. A missing or broken pandas import fails those tests rather
-than skipping them. Pandas remains optional for ordinary package use. The pandas
+Use NumPy 2.1 or later for the full suite, which exercises saved-fold
+checkpoints. The test extra includes pandas for the binary and multiclass
+DataFrame feature-name checks. Those tests fail if pandas is missing or
+cannot be imported. Pandas remains optional for ordinary package use. The pandas
 minimum for the test extra is 2.2.0 on Python 3.11 and 3.12, 2.2.3 on
 Python 3.13, 2.3.3 on Python 3.14, and 3.0.6 on Python 3.15 and later.
 
@@ -75,12 +76,14 @@ reducer ran in both the Ensemble base and final learners.
   For the earlier Ensemble DWD 0.4.0 and DWD 2.0.1 wheels, use the
   [0.4.0 test procedure](https://github.com/cheng338/ensemble-dwd/blob/v0.4.0/docs/installed-tests.md)
   and the corresponding release sources.
-- Put exactly one compatible DWD wheel in its dedicated directory and exactly
-  one ensemble-DWD wheel in another. The commands below expect a native DWD
-  wheel built for the target OS and interpreter. For a portable check, build
-  the DWD wheel with `DWD_BUILD_ACCEL=0` and select `--backend portable`.
-- Replace every quoted absolute-path placeholder. Choose a new environment and
-  an absent test-bundle destination outside both source checkouts.
+- Start in the parent directory of the two source trees, `dwd-source` and
+  `ensemble-source`. The commands create `ensemble-wheel-env` and
+  `ensemble-installed-tests` alongside them. Neither should already exist.
+- After building, check that `dwd-wheels` and `ensemble-wheels` under the
+  same parent directory each contain exactly one compatible wheel. The
+  commands expect a native DWD wheel built for the target OS and interpreter.
+  For a portable check, build the DWD wheel with `DWD_BUILD_ACCEL=0` and
+  select `--backend portable`.
 - This recipe's route checker targets standard GIL-enabled x86-64 CPython 3.11
   and 3.12 with binary64 arithmetic on Windows or Linux. It does not qualify
   other architectures or free-threaded interpreters. This bounded validation
@@ -90,7 +93,7 @@ Create a fresh disposable virtual environment and activate it using your shell's
 activation command. All subsequent `python` commands must select that environment:
 
 ```shell
-python -m venv "/absolute/path/ensemble-wheel-env"
+python -m venv ensemble-wheel-env
 ```
 
 After activation, confirm the interpreter and prefix:
@@ -107,10 +110,11 @@ installations for this artifact check.
 
 ## Install, verify and test
 
-Build the development wheels from matching source revisions in the activated
-environment. For each DWD build mode (native or portable), use a separate
-clean checkout or fresh source-archive extraction and an empty wheel output
-directory. This keeps compiled files from an earlier build out of the wheel.
+Run these commands from the same parent directory with the environment active.
+Build the development wheels from matching source revisions. For each DWD
+build mode (native or portable), use a separate clean checkout or fresh
+source-archive extraction and empty wheel directories. This keeps compiled
+files from an earlier build out of the wheel.
 The commands disable pip's wheel cache. For the wheel build and inspection
 steps, see **Building and installing** in `docs/compiled_residual.md` in the
 matching DWD source tree.
@@ -118,24 +122,22 @@ matching DWD source tree.
 Set `DWD_BUILD_ACCEL=1` for a native build or `DWD_BUILD_ACCEL=0` for a portable build in the shell where you run these commands.
 
 ```shell
-python -m pip wheel --no-cache-dir --no-deps --wheel-dir "/absolute/path/dwd-wheels" "/absolute/path/dwd-source"
-python -m pip wheel --no-cache-dir --no-deps --wheel-dir "/absolute/path/ensemble-wheels" "/absolute/path/ensemble-source"
+python -m pip wheel --no-cache-dir --no-deps --wheel-dir dwd-wheels ./dwd-source
+python -m pip wheel --no-cache-dir --no-deps --wheel-dir ensemble-wheels ./ensemble-source
 ```
 
 ```shell
-python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" install --wheel-dir "/absolute/path/dwd-wheels"
-python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" install --wheel-dir "/absolute/path/ensemble-wheels" --extras test --dwd-wheel-dir "/absolute/path/dwd-wheels"
+python -I -B ensemble-source/tests/ci_artifacts.py install --wheel-dir dwd-wheels
+python -I -B ensemble-source/tests/ci_artifacts.py install --wheel-dir ensemble-wheels --extras test --dwd-wheel-dir dwd-wheels
 python -m pip check
-python -I -B "/absolute/path/ensemble-source/tests/ci_artifacts.py" bundle --source "/absolute/path/ensemble-source" --destination "/absolute/path/ensemble-installed-tests"
-cd "/absolute/path/ensemble-installed-tests"
-python -I -B "/absolute/path/dwd-source/tests/ci_artifacts.py" check --dwd-wheel-dir "/absolute/path/dwd-wheels" --ensemble-wheel-dir "/absolute/path/ensemble-wheels" --backend native --route-contract current --expected-platform windows --expected-python 3.12
+python -I -B ensemble-source/tests/ci_artifacts.py bundle --source ensemble-source --destination ensemble-installed-tests
+cd ensemble-installed-tests
+python -I -B ../dwd-source/tests/ci_artifacts.py check --dwd-wheel-dir ../dwd-wheels --ensemble-wheel-dir ../ensemble-wheels --backend native --route-contract current --expected-platform windows --expected-python 3.12
 python -I -B -m pytest tests -o "python_files=test*.py" -ra
 ```
 
 Use `--expected-platform linux` on Linux and `--expected-python 3.11` for a 3.11
-interpreter. The flags verify the intended runtime rather than emulate it.
-The `cd` example works in PowerShell and POSIX shells; Windows Command Prompt
-needs `cd /d` when changing drives.
+interpreter. The flags check the actual runtime.
 
 Require installation, dependency consistency, artifact verification and pytest
 to succeed. An artifact failure is not cured by a later passing test suite.

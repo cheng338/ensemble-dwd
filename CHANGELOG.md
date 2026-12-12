@@ -5,6 +5,12 @@ accompanying his dissertation.
 
 ## 0.4.2.dev13 (development)
 
+- Restore checkpointed searches with scikit-learn 1.10 for frozen models,
+  cached pipelines, equivalent folds and completed-pair recovery. Keep the
+  new Pipeline default and explicit `transform_input=None` distinct on replay.
+- Require NumPy 2.1 or later to create or resume Ensemble's saved-fold
+  checkpoints. On earlier supported NumPy versions, use
+  `run_adaptive_search(..., checkpointing=False)` in a new directory.
 - Fix adaptive CV rankings and boundary decisions for exact scores and
   tolerances containing NumPy integers. Detect rounded fold means in standard
   accuracy records and check the overall mean against the original counts.

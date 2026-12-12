@@ -302,7 +302,9 @@ which is incompatible with `--no-refine`. See
 acceptance and resume rules, including acceptance restricted to the declared
 range when a selected ratio is at an endpoint.
 
-The default invocation previews costs without loading data. `--run` loads a
+The default invocation previews costs without loading data. Starting or
+resuming a search with `--run` requires NumPy 2.1 or later for saved-fold
+checkpoints. After checking this requirement, the script loads a
 local archive while preserving a supplied test split. Final fitting follows
 an accepted saved review, then held-out scoring. Each completed fold fit and
 the final refit save compact diagnostics. Use `--resume --run` with the same

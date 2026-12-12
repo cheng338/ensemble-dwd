@@ -35,7 +35,7 @@ from ensemble_dwd._validation import _reject_complex
 EXAMPLES_DIRECTORY = str(Path(__file__).resolve().parent)
 if EXAMPLES_DIRECTORY not in sys.path:
     sys.path.insert(0, EXAMPLES_DIRECTORY)
-from tune_mnist import (positive_int, add_seed_arguments, seed_search_options,
+from tune_mnist import (check_checkpoint_runtime, positive_int, add_seed_arguments, seed_search_options,
                         add_preprocessing_arguments, preprocessing_options,
                         report_seed_options, add_ratio_arguments, ratio_search_options,
                         add_dwd_solver_arguments, dwd_solver_options,
@@ -302,6 +302,7 @@ def main(argv=None):
         return
     if args.data is None:
         parser.error('--data is required with --run.')
+    check_checkpoint_runtime(parser)
 
     try:
         X_train, X_test, y_train, y_test, provenance = load_local_multiclass_data(

@@ -25,7 +25,8 @@ from sklearn.pipeline import FeatureUnion, Pipeline
 from sklearn.preprocessing import LabelBinarizer, LabelEncoder
 from sklearn.utils import Bunch
 from sklearn.utils._available_if import _AvailableIfDescriptor
-from sklearn.utils._metadata_requests import MetadataRequest, MethodMetadataRequest, RequestMethod
+from sklearn.utils._metadata_requests import (COMPOSITE_METHODS, SIMPLE_METHODS, MetadataRequest,
+                                              MethodMetadataRequest, RequestMethod)
 
 import checkpoint_frozen
 
@@ -650,21 +651,41 @@ class _Admission:
         if type(request) is not MetadataRequest:
             _refuse(path, 'the supplied metadata request is unqualified')
         fields = _fields(request)
-        owner = fields.get('owner')
+        # As in _routing_identity, inspect only stored methods. Looking up a
+        # composite by attribute can create it and change the checkpoint key.
+        modern = hasattr(MethodMetadataRequest, 'add_auto_request')
+        root_fields = {'owner', *SIMPLE_METHODS}
+        method_fields = {'_requests', 'owner', 'method'}
+        policies = ('_auto_requests', '_explicit_requests') if modern else ()
+        if modern:
+            root_fields.add('_composite_requests')
+            method_fields.update(policies)
+        if (type(fields) is not dict or any(type(key) is not str for key in fields)
+                or fields.keys() != root_fields):
+            _refuse(path, 'the metadata request has unqualified settings')
+        composite = fields.get('_composite_requests', {})
+        if (type(composite) is not dict
+                or any(type(key) is not str or key not in COMPOSITE_METHODS for key in composite)):
+            _refuse(path, 'the composite request has unqualified settings')
+        owner = fields['owner']
         if issubclass(type(owner), BaseEstimator):
             self.model(owner, path + '.owner', {}, data_role=True)
         else:
             self.check_data(owner, path + '.owner')
-        for name, entry in fields.items():
-            if name == 'owner':
-                continue
+        for name in (*SIMPLE_METHODS, *composite):
+            entry = composite[name] if name in composite else fields[name]
             if type(entry) is not MethodMetadataRequest:
                 _refuse(path, 'the method request has unqualified behavior')
             state = _fields(entry)
-            if (state.keys() != {'_requests', 'owner', 'method'}
+            if (type(state) is not dict or any(type(key) is not str for key in state)
+                    or state.keys() != method_fields
                     or type(state['method']) is not str or state['method'] != name
                     or type(state['_requests']) is not dict):
                 _refuse(path, 'the method request has unqualified settings')
+            for policy in policies:
+                names = state[policy]
+                if type(names) is not set or any(type(key) is not str for key in names):
+                    _refuse(path, 'the method request has a custom routing policy')
             # A passthrough scorer can inherit the estimator's score request.
             if state['owner'] is not owner:
                 if issubclass(type(state['owner']), BaseEstimator):

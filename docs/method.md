@@ -741,6 +741,15 @@ proposed. Earlier candidates remain eligible, and verified completed fold
 records can be reused across an explicit resume. This is separate from
 optional reuse of the classifier's cached base fits.
 
+Creating or resuming saved-fold checkpoints requires NumPy 2.1 or later,
+including replay of a completed search and final-only recovery. Earlier NumPy
+versions allow an application to replace array formatting without exposing the
+active formatter. This can change which warnings become fit failures and which
+candidate wins. On those versions, run a fresh search with
+`run_adaptive_search(..., checkpointing=False)` in a new directory. After a
+NumPy upgrade, start a new checkpointed run because each checkpoint records
+the runtime that produced its folds.
+
 ### Choosing inputs for adaptive search
 
 Choose the input representation before starting a Python study. With
@@ -836,6 +845,56 @@ Worker fits and final-only recovery verify those rules. A grid that
 replaces components can bind rules for several possible owners, including
 losing candidates. Use a fresh search for application-defined metric
 implementations that the checkpoint cannot identify.
+
+When an estimator configures metadata routing, a checkpoint distinguishes
+automatic requests, explicit overrides and aliases. The owner named in a
+routing warning or error also matters when warning filters can turn its
+message into a fit failure. A checkpoint also records the original owner
+when a request can change during fit, including settings it shares with a
+custom clone. Class-level request declarations retain their order and any
+dictionary they share with a fit parameter. A Python restart can change the
+iteration order of scikit-learn's internal request-name sets. Checkpoints
+compare those flags by membership and preserve order for displayed estimator
+parameters, such as a set of scorers. A fit can create its first metadata
+request after the search starts. NumPy's array display settings can then
+change which routing warnings match a warning-as-error filter. A checkpoint
+verifies these settings in the caller and each worker and when reopening
+saved results. Process workers can start with NumPy's default display
+settings. Use a serial checkpoint for caller-only display settings or
+configure the same settings in the workers. Use `checkpointing=False`
+with an application-defined NumPy formatter. Masked arrays also have a
+separate display marker. A checkpoint records that string and whether NumPy
+displays it.
+
+If automatic routing can append two or more new names to one method, successive
+clones can expose them in different orders. Use `checkpointing=False` for
+these requests. A standalone stock histogram gradient booster with scalar
+settings and loss scoring can still checkpoint with automatic requests disabled.
+
+An application-defined estimator or callback with access to a histogram
+booster or its live fit settings can change those requests during fitting or
+prediction. Use `checkpointing=False` for these estimators and callbacks. A
+nested parameter search that replaces estimators can also expose the booster
+to application code. A stock pipeline can checkpoint a stock booster
+alongside an independent custom transformer.
+
+Custom estimators can use checkpointing with inherited scikit-learn routing
+and ordinary declarative requests. For example, a `StandardScaler` subclass
+can customize `get_feature_names_out` and resume a checkpointed pipeline.
+Use `checkpointing=False` for application-defined routing getters or routing helpers whose behavior the checkpoint cannot
+verify. A property that conditionally exposes `partial_fit` or an
+application-defined `__getattr__` that supplies `fit_transform` also
+requires a fresh search. The checkpoint cannot infer that routing decision
+from the estimator's parameters. A fresh search also supports
+custom diagnostic formatting and owner state such as a fitted decision tree.
+To reuse saved folds, computations created inside application code must give
+repeatable results for the same declared inputs. For example, a custom
+`fit` can construct a pandas Series that appears in a routing warning. If
+the displayed precision affects whether that warning becomes an error, give
+the estimator a precision parameter and apply it with `pandas.option_context`
+around the entire operation that emits the warning in each worker. Use
+`checkpointing=False` when the fit must use whichever pandas display
+settings are active in the caller or worker.
 
 For a fresh adaptive run, pass `checkpointing=False` to the Python function.
 This uses scikit-learn's ordinary cloning during cross-validation and final

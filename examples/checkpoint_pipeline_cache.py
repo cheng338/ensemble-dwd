@@ -593,16 +593,17 @@ class _Memory:
         raise error
 
     def cache(self, function, *, ignore=()):
-        # The floor uses _fit_transform_one; recent sklearn passes callbacks
-        # separately and explicitly excludes those orchestration arguments.
+        # sklearn 1.10 adds callback_params for callback notifications only.
+        # Transformer metadata still travels in params and stays in the key.
         ignored = set(ignore)
         plain = getattr(sklearn_pipeline, '_fit_transform_one', None)
         callbacks = getattr(sklearn_pipeline, '_fit_transform_one_with_callbacks', None)
         signature = inspect.signature(function)
+        data_fields = {'transformer', 'X', 'y', 'weight', 'message_clsname', 'message', 'params'}
         supported = ((function is plain and not ignored)
-                     or (function is callbacks and ignored == {'caller', 'callback_ctx'}))
-        if not supported or set(signature.parameters) - ignored != {
-                'transformer', 'X', 'y', 'weight', 'message_clsname', 'message', 'params'}:
+                     or (function is callbacks and ignored in (
+                         {'caller', 'callback_ctx'}, {'caller', 'callback_ctx', 'callback_params'})))
+        if not supported or set(signature.parameters) != data_fields | ignored:
             from cv_checkpoint import CheckpointError
             error = CheckpointError('Unsupported sklearn Pipeline cache call. Set memory=None on the caching pipeline.')
             self.failures.append(error)

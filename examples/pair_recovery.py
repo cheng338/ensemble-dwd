@@ -18,6 +18,7 @@ from dwd.gen_kern_dwd import KernGDWD
 from dwd.kernel_state import dense_training_basis_matches_v1, kernel_fit_comparison_sha256_v1
 from ensemble_dwd import EnsembleKernelDWD, OvOClassifier
 from ensemble_dwd.multiclass import _fit_pair
+from checkpoint_frozen import plain_pipeline_input
 from search_support import CandidateEvaluator, checkpoint_data_fingerprint, feature_view, feature_schema_sha256, json_safe
 from _pair_store import PairStore, StoreMismatch, digest, _read_envelope
 import _pair_store
@@ -156,7 +157,7 @@ def check_source_hashes(config):
 def validate_supported(model, *, require_numeric_gamma=True):
     if type(model) is not Pipeline or len(model.steps) != 2 or model.memory is not None or model.verbose:
         raise ValueError('Pair recovery requires a plain two-step Pipeline')
-    if getattr(model, 'transform_input', None) is not None:
+    if not plain_pipeline_input(model):
         raise ValueError('Pair recovery does not support metadata routing')
     scaler, ovo = (item[1] for item in model.steps)
     if (type(scaler) not in (StandardScaler, UnitPixelScaler) or type(ovo) is not OvOClassifier

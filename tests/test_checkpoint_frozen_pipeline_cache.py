@@ -4,6 +4,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import gc
+import inspect
 from io import BytesIO
 import os
 from pathlib import Path
@@ -37,6 +38,21 @@ import checkpoint_pipeline_cache
 
 def cache_outputs(directory):
     return Path(extended_path(directory)).rglob('output.pkl')
+
+
+def test_checked_cache_requires_exact_pipeline_exclusions(tmp_path):
+    pipeline = checkpoint_pipeline_cache.sklearn_pipeline
+    helper = getattr(pipeline, '_fit_transform_one_with_callbacks', pipeline._fit_transform_one)
+    callbacks = {'caller', 'callback_ctx', 'callback_params'}
+    expected = callbacks.intersection(inspect.signature(helper).parameters)
+    # Toggle each name to exercise missing and extraneous callback arguments
+    # across sklearn versions, and never let a call exclude transformer params.
+    for name in (*callbacks, 'params'):
+        failures = []
+        memory = checkpoint_pipeline_cache._Memory(str(tmp_path), 'test', failures)
+        with pytest.raises(cv_checkpoint.CheckpointError, match='Unsupported sklearn Pipeline cache call') as exc:
+            memory.cache(helper, ignore=expected ^ {name})
+        assert failures == [exc.value]
 
 
 class OptionalSearch(TransformerMixin, BaseEstimator):

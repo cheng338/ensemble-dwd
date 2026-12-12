@@ -32,7 +32,7 @@ from threadpoolctl import threadpool_limits
 from checkpoint_frozen import (FrozenCheckpointError, check_fitted_aliases, check_setter_routes,
                                publish_frozen_outputs, supplies_estimator)
 from cv_checkpoint import (CheckpointError, CheckpointedCV, _Lease, _check_legacy_rng_fit, _check_pipeline_cache, _digest, _frozen_alias_identity,
-                           _snapshot_inputs, _stable, check_parameter_transport,
+                           _snapshot_inputs, _stable, check_parameter_transport, require_checkpoint_numpy,
                            validate_cv_seeds, validate_seed, validate_seed_parameters, check_selection_state,
                            _adaptive_selection_scope, diagnostics)
 
@@ -877,7 +877,9 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     The candidate/expansion budgets hold final fitting and held-out scoring if
     review remains unfinished. A documented same-slice empirical plateau may
     end outward checks at a tied edge; local bracketing and stability still
-    apply. Explicit resume reuses only completed, verified candidate/fold fits
+    apply. The default saved-fold mode requires NumPy 2.1 or later. On older
+    NumPy, use ``checkpointing=False`` in a new directory for a fresh search.
+    Explicit resume reuses only completed, verified candidate/fold fits
     under the same data, folds, parameters, policy and runtime identity.
     Checkpointing owns dense features and array targets. Each pandas feature
     frame uses its own common dtype and positional row index. Supported text
@@ -950,6 +952,8 @@ def run_adaptive_search(pipeline, grid, X_train, y_train, X_test, y_test, folds,
     elif not isinstance(checkpointing, (bool, np.bool_)):
         raise ValueError('checkpointing must be boolean.')
     checkpointing = bool(checkpointing)
+    if checkpointing:
+        require_checkpoint_numpy()
     if type(reuse_equivalent_folds) is str and reuse_equivalent_folds == 'auto':
         pass
     elif isinstance(reuse_equivalent_folds, (bool, np.bool_)):

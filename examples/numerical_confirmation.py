@@ -18,7 +18,7 @@ from sklearn.base import clone
 
 from checkpoint_admission import check_frozen_policy
 from cv_checkpoint import (CheckpointError, CheckpointedCV, _apply_candidate_parameters, _clone_checkpoint_template,
-                           _configured_candidate, _frozen_candidate_sha256, _snapshot_inputs)
+                           _configured_candidate, _frozen_candidate_sha256, _snapshot_inputs, require_checkpoint_numpy)
 from ensemble_dwd import EnsembleKernelDWD
 from evaluation_reporting import base_stationarity, ensemble_parameter_path
 from search_support import _io_path, bare_parameters, copy_search_record, json_safe
@@ -341,6 +341,8 @@ def run_numerical_confirmation(*, pipeline, results, rows, searches, folds, X, y
 
     if type(checkpointing) is not bool:
         raise ValueError('checkpointing must be boolean.')
+    if checkpointing:
+        require_checkpoint_numpy()
     if type(pair_recovery) is not bool:
         raise ValueError('pair_recovery must be boolean.')
     if pair_recovery_max_bytes is not None:

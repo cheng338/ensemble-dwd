@@ -123,16 +123,16 @@ search = GridSearchCV(
 [resource and diagnostics guide](#resource-use-and-diagnostics) to locate
 a pair's sampled and selected rows in the complete training data.
 
-In `0.4.1`, direct fits and accuracy scoring preserve large class IDs
+Direct fits and accuracy scoring preserve large class IDs
 from pandas sparse `uint64` arrays, nullable integer arrays, and categoricals
 with sparse integer categories. When scikit-learn splits the data outside the estimator,
 prepare large integer targets before calling the search. For a zero-filled
 sparse Series, `y.to_numpy(dtype="uint64", copy=True)` preserves adjacent
 IDs above `2**53`. Use the original Series before any lossy row selection.
 
-In Ensemble DWD `0.4.1`, `OvOClassifier.fit` preserves the feature
-layout of contiguous transposes of NumPy memory maps. Before sending pairs
-to process workers, it copies features or labels backed by a copy-on-write
+`OvOClassifier.fit` preserves the feature layout of contiguous transposes
+of NumPy memory maps. Before sending pairs to process workers, it copies
+features or labels backed by a copy-on-write
 map (mode `'c'`) so workers see the parent's private edits. It also copies
 mapped features or labels that reverse an axis of length greater than one,
 such as `X_map[::-1]` or `X_map[:, ::-1]`. Each affected input is copied
@@ -144,9 +144,11 @@ input before calling `OvOClassifier.fit` with process workers. This applies
 to contiguous transposes whose order differs from the backing map, privately
 edited features or labels, and reversed mapped views. Use
 `X = np.array(X, order='K', copy=True)` or `y = np.array(y, copy=True)` as
-appropriate. With either version, make the same copies before calling an
-outer process-parallel `GridSearchCV.fit`. The outer search sends inputs to
-workers before the classifier receives them.
+appropriate.
+
+Make the same copies before calling an outer process-parallel
+`GridSearchCV.fit`. The outer search sends inputs to workers before the
+classifier receives them.
 
 ## Validation behavior
 
@@ -237,9 +239,10 @@ class pair and base learner. The optional `--final-native-threads` argument
 accepts only 1. Outer CV `--jobs` defaults to 1 and controls independent CV
 tasks. See [native threads by phase](method.md#native-threads-by-phase).
 
-Pair fits stay sequential within each outer CV worker. No data are loaded
-without `--run`. From the Ensemble checkout root, use these examples in POSIX
-shell, PowerShell, or Command Prompt with a local split MNIST archive.
+Pair fits stay sequential within each outer CV worker. The preview loads no
+data. Starting or resuming a search with `--run` requires NumPy 2.1 or later
+for saved-fold checkpoints. From the Ensemble checkout root, use these examples
+in POSIX shell, PowerShell, or Command Prompt with a local split MNIST archive.
 
 ```shell
 python examples/tune_mnist_multiclass.py --smoke-grid
